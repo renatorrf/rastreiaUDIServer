@@ -1,5 +1,17 @@
 # Checkout Pix BTG e taxa fixa por unidade
 
+## Checkout pagar-primeiro e cartão online — revisão de 05/12/2026
+
+- Migrações **0079** (conta self-service, endereços, perfil por loja) e **0080/0081** (fluxo pagar-primeiro e cartão) preparadas e testadas em PGlite; **não aplicadas** ao banco compartilhado nesta revisão. Conferir `rastreia.schema_migrations` antes de aplicar.
+- Novos pedidos usam `flow_version=3`: o checkout cria o pedido direto em `WAITING_PAYMENT` (15 minutos) já com a cobrança reservada — Pix ou cartão online. CARD_PRESENT continua aguardando aprovação da loja.
+- Confirmado o pagamento, o pedido vai a `CONFIRMED` automaticamente (approval_kind `AUTOMATIC`) enquanto a loja estiver aberta (`commerce_store_open`, horário de `stores.opening_time/closing_time/operating_weekdays`) e existir um gestor ativo (`commerce_store_actor`). Loja fechada: o pedido fica `RECEIVED` (Pago · aguardando a loja) e a loja confirma manualmente.
+- O cliente pode cancelar enquanto não há pagamento confirmado nem entrega vinculada (`POST /customer/commerce/orders/:id/cancel`, motivo 5–500). Cancelamento de pedido pago gera `refund_required`; a loja devolve pelo banco e limpa o marcador com `POST /commerce/stores/:storeId/orders/:id/refund-mark` (senha do gestor).
+- **Cartão online (0081)**: BTG Pay Link de pagamento. Único método `CREDIT_CARD`, mínimo R$ 5,00, parcelas limitadas a valor/5 e ao teto configurado por loja (`cardMaxInstallments`, 1–24). Nenhum dado de cartão passa pelo app; o cliente paga na página do banco (`linkUrl` exposto ao cliente somente em `PENDING` dentro do prazo). Settle espelha o Pix: valor divergente ou tardio → `REVIEW_REQUIRED` + devolução; financeiro registra method `CARD`.
+- Ofertas de retenção funcionam no fluxo novo (`retention_apply` aceita `WAITING_PAYMENT` + fluxo ≥ 2, aplicação ainda na mesma transação do checkout).
+- Endpoints novos: `POST /public/customers/sign-up`, `GET/POST/DELETE /customer/addresses`, `GET /public/geo/cep/:cep` (ViaCEP, host fixo), `GET/PUT /customer/commerce/carts/:id/checkout-profile|checkout-address` (perfil preferido pela loja do carrinho).
+- Ativação do cartão: habilitar o produto na aplicação (Ativação BTG), registrar o segundo webhook (`payment-link.paid`) com ID/segredo próprios (mesma URL), informar conta e agência BTG no vínculo da empresa e reautorizar (escopo OAuth passa a incluir `brn:btg:empresas:banking:payment-link`, configurável por `BTG_PAYMENT_LINK_SCOPE`). Ver `btg-payment-link.md`.
+- Testes: 621 backend (inclui PGlite do fluxo novo, cartão e cancelamento), frontend direcionados verdes, build/tsc/lint aprovados. Sem cobrança bancária real.
+
 ## Entrega desta etapa
 
 - Migração **0067_commerce_pix_checkout.sql** aplicada em etapa anterior. A nova **0068_commerce_store_approval.sql** está preparada/testada isoladamente, ainda não aplicada ao banco compartilhado.
