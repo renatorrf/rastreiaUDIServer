@@ -16,8 +16,8 @@ export async function fulfillCommerceOrder(client:PoolClient,id:string,create=cr
  if(!lookup)return;
  await client.query("SELECT pg_advisory_xact_lock(hashtext('commerce-orders:'||$1))",[lookup.store_id]);
  const order=(await client.query<FulfillmentOrder>(`SELECT *,subtotal_cents+delivery_fee_cents AS total_cents FROM commerce_orders
-  WHERE id=$1 AND flow_version=2 AND status='CONFIRMED' AND fulfillment='DELIVERY' AND approved_by IS NOT NULL
-  AND (payment_method='CARD_PRESENT' OR EXISTS(SELECT 1 FROM commerce_pix_payments p WHERE p.order_id=commerce_orders.id AND p.status='PAID')) FOR UPDATE`,[id])).rows[0];
+  WHERE id=$1 AND flow_version>=2 AND status='CONFIRMED' AND fulfillment='DELIVERY' AND approved_by IS NOT NULL
+  AND (payment_method='CARD_PRESENT' OR payment_method='CARD_ONLINE' OR EXISTS(SELECT 1 FROM commerce_pix_payments p WHERE p.order_id=commerce_orders.id AND p.status='PAID')) FOR UPDATE`,[id])).rows[0];
  if(!order)return;
  const auth:AuthContext={tenantId:order.tenant_id,userId:order.approved_by,role:'TENANT_MANAGER',storeIds:[order.store_id],sessionId:'commerce-fulfillment'};
  await setTenantContext(client,auth);
@@ -47,7 +47,7 @@ export async function fulfillCommerceOrder(client:PoolClient,id:string,create=cr
 }
 
 export async function maintainCommerceFulfillment(db:Database){
- const rows=await db.query<{id:string}>(`SELECT id FROM commerce_orders WHERE flow_version=2 AND status='CONFIRMED' AND fulfillment='DELIVERY'
+ const rows=await db.query<{id:string}>(`SELECT id FROM commerce_orders WHERE flow_version>=2 AND status='CONFIRMED' AND fulfillment='DELIVERY'
   AND fulfillment_next_check<=now() ORDER BY fulfillment_next_check,id LIMIT 30`);
  for(const row of rows.rows){
   try{await withTransaction(db,c=>fulfillCommerceOrder(c,row.id));}

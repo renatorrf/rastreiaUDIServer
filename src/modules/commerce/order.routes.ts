@@ -105,6 +105,12 @@ export async function orderRoutes(app:FastifyInstance,db:Database,env:AppEnv){
       if(!data)throw notFound('Pedido não encontrado.');return data;
     });
   });
+  app.post('/customer/commerce/orders/:id/cancel',{config:{rateLimit:{max:5,timeWindow:'1 minute'}}},async(req,reply)=>{
+    const {id}=z.object({id:z.uuid()}).parse(req.params);
+    const {reason}=z.object({reason:z.string().trim().min(5).max(500)}).strict().parse(req.body);parseIdempotencyKey(req.headers['idempotency-key']);
+    reply.header('Cache-Control','no-store');
+    try{return await identity(req,async c=>(await c.query('SELECT commerce_customer_cancel($1,$2) AS data',[id,reason])).rows[0]!.data);}catch(e){return orderError(e);}
+  });
   const manager=[authenticate(env,db),requireRoles('TENANT_MANAGER')];
   app.get('/commerce/stores/:storeId/orders/:id',{preHandler:manager},async(req,reply)=>{
     const {storeId,id}=z.object({storeId:z.uuid(),id:z.uuid()}).parse(req.params);reply.header('Cache-Control','no-store');
@@ -147,5 +153,13 @@ export async function orderRoutes(app:FastifyInstance,db:Database,env:AppEnv){
       'SELECT commerce_order_transition($1,$2,$3,$4,$5) AS data',[ids.id,ids.storeId,input.expectedVersion,input.status,input.reason])).rows[0]!.data})));
       return reply.header('Cache-Control','no-store').header('Idempotency-Replayed',String(result.replayed)).code(result.statusCode).send(result.body);
     }catch(e){return orderError(e);}
+  });
+  app.post('/commerce/stores/:storeId/orders/:id/refund-mark',{preHandler:[...manager,confirmManagerPassword(db)],config:{rateLimit:{max:5,timeWindow:'1 minute'}}},async(req,reply)=>{
+    const ids=z.object({storeId:z.uuid(),id:z.uuid()}).parse(req.params);parseIdempotencyKey(req.headers['idempotency-key']);
+    reply.header('Cache-Control','no-store');
+    try{return await withTenantTransaction(db,req.auth,async c=>{
+      await requireCommerceStore(c,ids.storeId);
+      return (await c.query('SELECT commerce_refund_mark($1,$2) AS data',[ids.id,ids.storeId])).rows[0]!.data;});}
+    catch(e){return orderError(e);}
   });
 }

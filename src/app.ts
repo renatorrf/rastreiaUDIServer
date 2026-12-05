@@ -31,6 +31,7 @@ import { organizationRoutes } from './modules/organization/organization.routes.j
 import { organizationOperationsRoutes } from './modules/organization/operations.routes.js';
 import { courierRoutes } from './modules/couriers/courier.routes.js';
 import { customerRoutes } from './modules/customers/customer.routes.js';
+import { customerAccountRoutes } from './modules/customers/customer-account.routes.js';
 import { commerceRoutes } from './modules/commerce/commerce.routes.js';
 import { liveRoutes } from './modules/commerce/live.routes.js';
 import { liveVideoRoutes } from './modules/commerce/live-video.routes.js';
@@ -232,6 +233,7 @@ export async function buildApp(options: BuildAppOptions = {}) {
   await userRoutes(app, database, env);
   await courierRoutes(app, database, env);
   await customerRoutes(app, database, objectStorage, env, locationState, options.routeDirectionsProvider ?? geoapify);
+  await customerAccountRoutes(app, database, env);
   await commerceRoutes(app, database, env);
   await financeRoutes(app, database, env);
   await retentionRoutes(app, database, env);
