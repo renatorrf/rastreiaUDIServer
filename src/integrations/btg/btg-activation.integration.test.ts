@@ -43,7 +43,7 @@ describe('BTG activation: isolated PostgreSQL migration, HTTP and RLS',()=>{
    CREATE TABLE platform_audit_logs(actor_platform_admin_id uuid,action text,entity_type text,entity_id uuid,target_tenant_id uuid,before_data jsonb,after_data jsonb,reason text);
    CREATE TABLE commerce_pix_payments(order_id uuid PRIMARY KEY,company_id uuid,status text,refund_required boolean DEFAULT false,paid_at timestamptz,created_at timestamptz DEFAULT now());
    GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA rastreia TO rastreia_runtime;`);
-  for(const name of ['0049_company_service_settings.sql','0065_btg_authorization.sql','0066_btg_company_settings.sql','0071_btg_platform_activation.sql'])
+  for(const name of ['0049_company_service_settings.sql','0065_btg_authorization.sql','0066_btg_company_settings.sql','0071_btg_platform_activation.sql','0078_btg_application_edit.sql'])
    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/'+name,import.meta.url),'utf8')+'COMMIT;');
   const hashed=await argon2.hash(password);
   await query('INSERT INTO platform_admins(id,password_hash) VALUES($1,$2)',[admin,hashed]);
@@ -80,11 +80,19 @@ describe('BTG activation: isolated PostgreSQL migration, HTTP and RLS',()=>{
   await expect(store.configuration(manager,otherCompany)).rejects.toMatchObject({code:'BTG_AUTHORIZATION_INVALID'});
  });
  it('blocks stale edits and changes while payments await reconciliation',async()=>{
+  const edit=(extra:Record<string,unknown>)=>app.inject({method:'PATCH',url:'/platform/btg/applications/'+applicationId,headers,payload:{...input,clientSecret:'',webhookId:null,linkedCount:1,expectedVersion:1,...extra}});
+  expect((await edit({name:'Novo nome'})).statusCode).toBe(200);
+  expect((await edit({})).statusCode).toBe(409);
+  expect((await edit({expectedVersion:2,clientId:'changed'})).statusCode).toBe(409);
   expect((await bind(1)).statusCode).toBe(409);
   const payment=randomUUID();await query("INSERT INTO commerce_pix_payments(order_id,company_id,status) VALUES($1,$2,'REQUESTED')",[payment,company]);
+  expect((await edit({expectedVersion:2,clientSecret:'replacement'})).statusCode).toBe(409);
   expect((await bind(2)).statusCode).toBe(409);
   await query("UPDATE commerce_pix_payments SET paid_at=now(),status='PAID',refund_required=true WHERE order_id=$1",[payment]);expect((await bind(2)).statusCode).toBe(409);
   await query('DELETE FROM commerce_pix_payments WHERE order_id=$1',[payment]);
+  const changed=await edit({expectedVersion:2,clientId:'new-client',clientSecret:'replacement'});
+  expect(changed.statusCode,changed.body).toBe(200);expect(changed.json()).toEqual({id:applicationId,reauthorize:true});
+  expect(await createBtgStore(db,env).configuration(manager,company)).toMatchObject({clientId:'new-client',clientSecret:'replacement',version:3});
  });
  it('denies company edits at both HTTP and database layers and hides technical credentials',async()=>{
   const result=await app.inject({url:'/company-service-settings',headers:managerHeaders});expect(result.statusCode,result.body).toBe(200);

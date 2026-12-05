@@ -5,7 +5,7 @@ import type { AppEnv } from '../../config/env.js';
 import { withPlatformTransaction, type Database } from '../../database/pool.js';
 import { authenticatePlatform } from '../../modules/auth/auth.guard.js';
 import { masterAudit } from '../../modules/billing/billing.service.js';
-import { encryptPayload } from '../../shared/encrypted-payload.js';
+import { decryptPayload,encryptPayload } from '../../shared/encrypted-payload.js';
 import { AppError, conflict, notFound } from '../../shared/errors.js';
 import { BTG_PIX_WEBHOOK } from './btg.webhook.js';
 
@@ -32,7 +32,8 @@ export async function btgActivationRoutes(app:FastifyInstance,db:Database,env:Ap
   reply.header('Cache-Control','no-store');
   const {search,offset}=z.object({search:z.string().trim().max(120).default(''),offset:z.coerce.number().int().min(0).max(100000).default(0)}).parse(request.query);
   return withPlatformTransaction(db,request.platformAuth,async c=>{
-   const applications=(await c.query(`SELECT id,name,mode,client_id AS "clientId",webhook_id AS "webhookId",created_at AS "createdAt"
+   const applications=(await c.query(`SELECT id,name,mode,client_id AS "clientId",webhook_id AS "webhookId",created_at AS "createdAt",version,
+    (SELECT count(*)::int FROM company_service_settings s WHERE s.provider='BTG' AND s.public_config->>'platformApplicationId'=btg_platform_applications.id::text) AS "linkedCount"
     FROM btg_platform_applications ORDER BY created_at DESC LIMIT 100`)).rows;
    const companies=(await c.query(`SELECT c.id,c.name,c.tenant_id AS "tenantId",c.status,
     coalesce(s.version,0) AS version,coalesce(s.enabled,false) AS enabled,
@@ -67,6 +68,36 @@ export async function btgActivationRoutes(app:FastifyInstance,db:Database,env:Ap
     after:{name:v.name,mode:v.mode,webhookConfigured:!!v.webhookId},reason:v.reason});
    return result;
   }).then(result=>reply.code(201).send(result));
+ });
+ app.patch('/platform/btg/applications/:id',writeOptions,async(request)=>{
+  const {id}=z.object({id:z.uuid()}).parse(request.params);
+  const v=z.object({name:z.string().trim().min(2).max(100),mode:z.enum(['sandbox','production']),clientId:z.string().trim().min(1).max(200),
+   clientSecret:z.string().trim().max(2048),webhookId:z.uuid().nullable(),webhookSecret:z.string().regex(/^[\x21-\x7e]{32,2048}$/).optional(),
+   expectedVersion:z.number().int().positive(),linkedCount:z.number().int().nonnegative(),...confirmation}).strict().parse(request.body);
+  if(env.BTG_ENCRYPTION_SECRET.length<32)throw conflict('Chave de proteção BTG indisponível.');
+  return withPlatformTransaction(db,request.platformAuth,async c=>{
+   await c.query("SELECT pg_advisory_xact_lock(hashtext('btg-platform-activation'))");
+   const a=(await c.query<{version:number;mode:string;client_id:string;webhook_id:string|null;secrets_encrypted:string}>('SELECT version,mode,client_id,webhook_id,secrets_encrypted FROM btg_platform_applications WHERE id=$1 FOR UPDATE',[id])).rows[0];
+   if(!a||a.version!==v.expectedVersion)throw conflict('A aplicação mudou. Atualize antes de editar.');
+   const links=(await c.query<{company_id:string}>("SELECT company_id FROM company_service_settings WHERE provider='BTG' AND public_config->>'platformApplicationId'=$1 ORDER BY company_id",[id])).rows.map(r=>r.company_id);
+   if(links.length!==v.linkedCount)throw conflict('Os vínculos mudaram. Atualize antes de editar.');
+   const clientChanged=v.clientId!==a.client_id||v.mode!==a.mode;
+   if(clientChanged&&!v.clientSecret)throw conflict('Informe o Client Secret do novo cliente ou ambiente.');
+   if((v.webhookId&&v.webhookId!==a.webhook_id&&!v.webhookSecret)||(!v.webhookId&&v.webhookSecret))throw conflict('Confira o ID e o segredo do webhook.');
+   const technical=Boolean(clientChanged||v.clientSecret||v.webhookSecret||v.webhookId!==a.webhook_id);
+   let encrypted=a.secrets_encrypted;
+   if(technical){
+    if(v.webhookId&&v.webhookId!==a.webhook_id&&(await c.query("SELECT 1 FROM company_service_settings WHERE provider='BTG' AND lower(public_config->>'webhookId')=$1 UNION ALL SELECT 1 FROM btg_platform_applications WHERE webhook_id=$1::uuid AND id<>$2",[v.webhookId,id])).rowCount)throw conflict('Webhook já utilizado.');
+    await c.query('SELECT id FROM stores WHERE company_id=ANY($1::uuid[]) ORDER BY id FOR UPDATE',[links]);
+    if((await c.query('SELECT 1 FROM unnest($1::uuid[]) AS t(company) WHERE btg_activation_has_pending(company) LIMIT 1',[links])).rowCount)throw conflict('Concilie os Pix pendentes antes de editar.');
+    const old=decryptPayload<{clientSecret:string;webhookSecret:string}>(encrypted,env.BTG_ENCRYPTION_SECRET);
+    encrypted=encryptPayload({clientSecret:v.clientSecret||old.clientSecret,webhookSecret:v.webhookId?(v.webhookSecret||old.webhookSecret):''},env.BTG_ENCRYPTION_SECRET);
+    await c.query("UPDATE company_service_settings SET version=version+1,updated_at=now() WHERE provider='BTG' AND company_id=ANY($1::uuid[])",[links]);
+   }
+   await c.query('UPDATE btg_platform_applications SET name=$2,mode=$3,client_id=$4,secrets_encrypted=$5,webhook_id=$6,version=version+1 WHERE id=$1',[id,v.name,v.mode,v.clientId,encrypted,v.webhookId]);
+   await masterAudit(c,request.platformAuth,{action:'btg.application.updated',entityType:'btg_application',entityId:id,after:{technical,companies:links.length,version:a.version+1},reason:v.reason});
+   return {id,reauthorize:technical&&links.length>0};
+  });
  });
  app.put('/platform/btg/companies/:id',writeOptions,async(request,reply)=>{
   reply.header('Cache-Control','no-store');const {id}=z.object({id:z.uuid()}).parse(request.params);const v=activationInput.parse(request.body);
