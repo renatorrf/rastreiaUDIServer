@@ -15,6 +15,7 @@ import { createIfoodWorker } from '../integrations/ifood/ifood.worker.js';
 import { maintainWorkdays } from '../modules/workdays/workday.service.js';
 import { expireCommerceOrders } from '../modules/commerce/order-maintenance.js';
 import { maintainCommercePix } from '../modules/commerce/pix.service.js';
+import { maintainCommerceCard } from '../modules/commerce/card.service.js';
 import { maintainCommerceFulfillment } from '../modules/commerce/order-fulfillment.service.js';
 import { expireCommerceLives } from '../modules/commerce/live-maintenance.js';
 import { maintainLiveVideo } from '../modules/commerce/live-video.service.js';
@@ -99,6 +100,13 @@ function tickPix(){
 }
 const pixInterval=setInterval(tickPix,10000);
 tickPix();
+let cardWork:Promise<void>|undefined;
+function tickCard(){
+  if(cardWork)return;
+  cardWork=maintainCommerceCard(database,env).catch(()=>{process.stderr.write('commerce worker: card reconciliation failed; retry scheduled\n');}).finally(()=>{cardWork=undefined;});
+}
+const cardInterval=setInterval(tickCard,10000);
+tickCard();
 let fulfillmentWork:Promise<void>|undefined;
 function tickFulfillment(){
   if(fulfillmentWork)return;
@@ -110,8 +118,9 @@ tickFulfillment();
 async function close(): Promise<void> {
   clearInterval(interval);
   clearInterval(pixInterval);
+  clearInterval(cardInterval);
   clearInterval(fulfillmentInterval);
-  await Promise.all([pixWork,fulfillmentWork]);
+  await Promise.all([pixWork,cardWork,fulfillmentWork]);
   await redis.close();
   await database.end();
   process.exit(0);

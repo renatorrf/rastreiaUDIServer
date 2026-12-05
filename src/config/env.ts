@@ -51,6 +51,7 @@ const envSchema = z.object({
   BTG_CLIENT_SECRET: optionalSecret,
   BTG_REDIRECT_URI: optionalSecret,
   BTG_ENCRYPTION_SECRET: optionalSecret,
+  BTG_PAYMENT_LINK_SCOPE: optionalSecret,
   IVS_ENABLED: z.enum(['true','false']).default('false').transform(value => value === 'true'),
   IVS_REGION: z.string().trim().default('us-east-1'),
   IVS_CHANNELS_JSON: z.string().default('{}'),

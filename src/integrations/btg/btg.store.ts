@@ -23,7 +23,8 @@ async function checkScope(client: PoolClient, state: Pick<BtgState,'tenantId'|'u
 async function credentialsFor(client:PoolClient,env:AppEnv,companyId:string):Promise<BtgCredentials>{
   const settings=await resolveCompanyService(client,env,companyId,'BTG');
   if(!companyServiceConfigured(settings)||!settings.version)throw new AppError(409,'BTG_COMPANY_NOT_CONFIGURED','Solicite à equipe de ativação a configuração BTG desta empresa.');
-  return {mode:settings.values['mode'] as 'sandbox'|'production',clientId:String(settings.values['clientId']),clientSecret:String(settings.values['clientSecret']),version:settings.version};
+  return {mode:settings.values['mode'] as 'sandbox'|'production',clientId:String(settings.values['clientId']),clientSecret:String(settings.values['clientSecret']),version:settings.version,
+    paymentLink:settings.values['paymentLinkEnabled']===true};
 }
 export function createBtgStore(database: Database, env: AppEnv): BtgStore {
   const transaction = <T>(state: BtgState, run: (client: PoolClient) => Promise<T>) =>

@@ -88,5 +88,6 @@ export async function maintainCommercePix(db:Database,env:AppEnv){
  if(failed)throw new Error('PIX_RECONCILIATION_RETRY_REQUIRED'); // Safe worker diagnostic, never bank bodies/tokens.
 }
 export async function storePaymentSettings(c:PoolClient,storeId:string){
- return (await c.query('SELECT enabled,delivery_fee_cents AS "deliveryFeeCents",version FROM commerce_payment_settings WHERE store_id=$1',[storeId])).rows[0]??{enabled:false,deliveryFeeCents:0,version:0};
+ return (await c.query('SELECT enabled,delivery_fee_cents AS "deliveryFeeCents",card_online_enabled AS "cardOnline",card_max_installments AS "cardMaxInstallments",version FROM commerce_payment_settings WHERE store_id=$1',[storeId])).rows[0]
+  ??{enabled:false,deliveryFeeCents:0,cardOnline:false,cardMaxInstallments:1,version:0};
 }

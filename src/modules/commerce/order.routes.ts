@@ -11,6 +11,7 @@ import { cartTokenHash,cartError } from './cart.routes.js';
 import { requireCommerceStore } from './commerce.service.js';
 import { confirmationPasswordSchema,confirmManagerPassword } from '../auth/confirm-manager-password.js';
 import { pixConnection,storePaymentSettings } from './pix.service.js';
+import { cardConnection } from './card.service.js';
 import QRCode from 'qrcode';
 import { writeAudit } from '../../shared/audit.js';
 import {whatsappRecipient} from '../communications/tracking-whatsapp.service.js';
@@ -125,16 +126,20 @@ export async function orderRoutes(app:FastifyInstance,db:Database,env:AppEnv){
   });
   app.post('/commerce/stores/:storeId/payment-settings',{preHandler:[...manager,confirmManagerPassword(db)],config:{rateLimit:{max:5,timeWindow:'1 minute'}}},async(req,reply)=>{
     const {storeId}=z.object({storeId:z.uuid()}).parse(req.params);
-    const input=z.object({enabled:z.boolean(),deliveryFeeCents:z.number().int().min(0).max(1000000),expectedVersion:z.number().int().nonnegative(),confirmationPassword:confirmationPasswordSchema}).strict().parse(req.body);
+    const input=z.object({enabled:z.boolean(),deliveryFeeCents:z.number().int().min(0).max(1000000),cardOnline:z.boolean().default(false),cardMaxInstallments:z.number().int().min(1).max(24).default(1),expectedVersion:z.number().int().nonnegative(),confirmationPassword:confirmationPasswordSchema}).strict().parse(req.body);
     const companyId=await withTenantTransaction(db,req.auth,async c=>{await requireCommerceStore(c,storeId);return (await c.query<{company_id:string}>('SELECT company_id FROM stores WHERE id=$1',[storeId])).rows[0]!.company_id;});
     if(input.enabled){const connection=await pixConnection(db,env,companyId);await connection.api.validateAccount();}
+    if(input.cardOnline)await cardConnection(db,env,companyId);
     reply.header('Cache-Control','no-store');
     return withTenantTransaction(db,req.auth,async c=>{
       await requireCommerceStore(c,storeId);await c.query("SELECT pg_advisory_xact_lock(hashtext('commerce-orders:'||$1))",[storeId]);
       const current=await storePaymentSettings(c,storeId);if(current.version!==input.expectedVersion)throw conflict('A taxa foi alterada. Recarregue e confira antes de salvar.');
-      await c.query(`INSERT INTO commerce_payment_settings(store_id,tenant_id,enabled,delivery_fee_cents) VALUES($1,$2,$3,$4)
-        ON CONFLICT(store_id) DO UPDATE SET enabled=EXCLUDED.enabled,delivery_fee_cents=EXCLUDED.delivery_fee_cents,version=commerce_payment_settings.version+1,updated_at=now()`,[storeId,req.auth.tenantId,input.enabled,input.deliveryFeeCents]);
-      await writeAudit(c,{tenantId:req.auth.tenantId,actorUserId:req.auth.userId,action:'commerce.payment-settings.updated',entityType:'store',entityId:storeId,beforeData:current,afterData:{enabled:input.enabled,deliveryFeeCents:input.deliveryFeeCents}});
+      await c.query(`INSERT INTO commerce_payment_settings(store_id,tenant_id,enabled,delivery_fee_cents,card_online_enabled,card_max_installments) VALUES($1,$2,$3,$4,$5,$6)
+        ON CONFLICT(store_id) DO UPDATE SET enabled=EXCLUDED.enabled,delivery_fee_cents=EXCLUDED.delivery_fee_cents,card_online_enabled=EXCLUDED.card_online_enabled,
+        card_max_installments=EXCLUDED.card_max_installments,version=commerce_payment_settings.version+1,updated_at=now()`,
+        [storeId,req.auth.tenantId,input.enabled,input.deliveryFeeCents,input.cardOnline,input.cardMaxInstallments]);
+      await writeAudit(c,{tenantId:req.auth.tenantId,actorUserId:req.auth.userId,action:'commerce.payment-settings.updated',entityType:'store',entityId:storeId,beforeData:current,
+        afterData:{enabled:input.enabled,deliveryFeeCents:input.deliveryFeeCents,cardOnline:input.cardOnline,cardMaxInstallments:input.cardMaxInstallments}});
       return storePaymentSettings(c,storeId);
     });
   });

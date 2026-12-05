@@ -52,6 +52,7 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
       CREATE FUNCTION current_user_id() RETURNS uuid LANGUAGE sql STABLE AS $$SELECT nullif(current_setting('app.user_id',true),'')::uuid$$;
       CREATE FUNCTION current_tenant_id() RETURNS uuid LANGUAGE sql STABLE AS $$SELECT nullif(current_setting('app.tenant_id',true),'')::uuid$$;
       CREATE TABLE platform_admins(id uuid PRIMARY KEY);
+      CREATE TABLE btg_platform_applications(id uuid PRIMARY KEY);
       CREATE FUNCTION is_master() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT EXISTS(SELECT 1 FROM platform_admins WHERE id=nullif(current_setting('app.platform_admin_id',true),'')::uuid)$$;
       CREATE TABLE tenants(id uuid PRIMARY KEY,status text DEFAULT 'ACTIVE',timezone text DEFAULT 'America/Sao_Paulo');
       CREATE TABLE companies(id uuid PRIMARY KEY,tenant_id uuid,status text DEFAULT 'ACTIVE');
@@ -88,6 +89,7 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0076_retention_offers.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0077_retention_phone_contacts.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0080_commerce_paid_first.sql',import.meta.url),'utf8')+'COMMIT');
+    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0081_commerce_card_online.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.query('INSERT INTO platform_admins VALUES($1)',[masterId]);
     await pg.query('INSERT INTO tenants(id) VALUES($1),($2)',[tenant,otherTenant]);
     const company=randomUUID();await pg.query('INSERT INTO companies(id,tenant_id) VALUES($1,$2)',[company,tenant]);
@@ -513,7 +515,7 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
   async function privileged(sql:string,values:unknown[]=[]){await pg.exec('RESET ROLE');const result=await pg.query(sql,values);await pg.exec('SET LOCAL ROLE rastreia_runtime');return result;}
   async function approvalFixture(method='PIX',mode='DELIVERY',enabled=true){
     const f=await checkoutFixture();await pg.query("UPDATE customer_profiles SET state='MG' WHERE id=$1",[f.profile]);
-    await pg.query('INSERT INTO commerce_payment_settings(store_id,tenant_id,enabled,delivery_fee_cents) VALUES($1,$2,$3,750)',[store,tenant,enabled]);
+    await pg.query('INSERT INTO commerce_payment_settings(store_id,tenant_id,enabled,delivery_fee_cents,card_online_enabled) VALUES($1,$2,$3,750,$4)',[store,tenant,enabled,method==='CARD_ONLINE']);
     const submit=async()=> (await pg.query<{data:TestOrder&{deliveryId:string|null;paymentMethod:string;flowVersion:number;approvalKind:'STORE'|'AUTOMATIC';canCancel:boolean;totalCents:number;payment:{status:string}|null}}>(
       'SELECT commerce_checkout_for_approval($1,$2,2,$3,$4,$5,$6,1,$7) AS data',[f.id,ownerHash,requestHash({approval:f.id,method}),mode,f.profile,f.profileVersion,method])).rows[0]!.data;
     return {...f,submit};
@@ -539,7 +541,7 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
     expect((await privileged('SELECT round(extract(epoch FROM expires_at-now())) AS seconds FROM commerce_pix_payments WHERE order_id=$1',[o.id])).rows[0]).toEqual({seconds:'900'});
     await privileged('SELECT commerce_pix_settle($1,5750,$2,now())',[o.id,'E-paidfirst-'+o.id]);
     expect((await pg.query<{data:TestOrder}>('SELECT commerce_order_read($1) AS data',[o.id])).rows[0]!.data.status).toBe('CONFIRMED');
-    const create=await bridge(o.id);expect(create).toHaveBeenCalledOnce();expect(create.mock.calls[0]![2].deliveryInstructions).toContain('PIX PAGO');
+    const create=await bridge(o.id);expect(create).toHaveBeenCalledOnce();expect(create.mock.calls[0]![2].deliveryInstructions).toContain('PAGO — não cobrar novamente.');
     expect(await bridge(o.id)).not.toHaveBeenCalled();await privileged('SELECT commerce_pix_settle($1,5750,$2,now())',[o.id,'E-paidfirst-'+o.id]);
     expect((await pg.query('SELECT on_hand,reserved FROM commerce_inventory_balances WHERE variant_id=$1',[f.v.id])).rows[0]).toEqual({on_hand:8,reserved:0});
   }));
@@ -613,6 +615,33 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
     await pg.query("SELECT commerce_order_transition($1,$2,3,'CONFIRMED','')",[o.id,store]);
     expect(await bridge(o.id)).toHaveBeenCalledOnce();
     expect((await pg.query('SELECT on_hand,reserved FROM commerce_inventory_balances WHERE variant_id=$1',[f.v.id])).rows[0]).toEqual({on_hand:8,reserved:0});
+  }));
+  it('paid-first: card online creates the link reservation, settles like Pix and releases automatically',()=>context('manager',async()=>{
+    const f=await approvalFixture('CARD_ONLINE');const o=await f.submit();
+    expect(o).toMatchObject({status:'WAITING_PAYMENT',flowVersion:3,paymentMethod:'CARD_ONLINE',approvalKind:'AUTOMATIC',cardOnline:true});
+    expect((await privileged('SELECT status FROM commerce_card_payments WHERE order_id=$1',[o.id])).rows[0]).toEqual({status:'CREATED'});
+    expect(await bridge(o.id)).not.toHaveBeenCalled();
+    await privileged('SELECT commerce_card_settle($1,5750,$2,now())',[o.id,'C-settled-'+o.id]);
+    expect((await pg.query<{data:TestOrder}>('SELECT commerce_order_read($1) AS data',[o.id])).rows[0]!.data.status).toBe('CONFIRMED');
+    const create=await bridge(o.id);expect(create).toHaveBeenCalledOnce();expect(create.mock.calls[0]![2].deliveryInstructions).toContain('PAGO — não cobrar novamente.');
+    const report=await financeReport(client,store,today(),today());expect(report.cash.incomingCents).toBe(5750);
+  }));
+  it('paid-first: divergent card money lands in review with refund and never dispatches',()=>context('manager',async()=>{
+    const o=await (await approvalFixture('CARD_ONLINE')).submit();
+    await privileged('SELECT commerce_card_settle($1,1000,$2,now())',[o.id,'C-divergent-'+o.id]);
+    expect(await bridge(o.id)).not.toHaveBeenCalled();
+    const row=await privileged('SELECT status,refund_required,paid_amount_cents FROM commerce_card_payments WHERE order_id=$1',[o.id]);
+    expect(row.rows[0]).toEqual({status:'REVIEW_REQUIRED',refund_required:true,paid_amount_cents:1000});
+  }));
+  it('paid-first: an unpaid card order expires with the reservation and the customer can cancel before paying',()=>context('manager',async()=>{
+    const f=await approvalFixture('CARD_ONLINE');const o=await f.submit();
+    expect((await pg.query<{data:{canCancel:boolean}}>('SELECT commerce_order_read($1) AS data',[o.id])).rows[0]!.data.canCancel).toBe(true);
+    expect((await pg.query<{data:TestOrder}>('SELECT commerce_customer_cancel($1,$2) AS data',[o.id,'Desisti da compra agora'])).rows[0]!.data.status).toBe('CANCELLED');
+    expect((await privileged('SELECT status FROM commerce_card_payments WHERE order_id=$1',[o.id])).rows[0]).toEqual({status:'EXPIRED'});
+    expect((await pg.query('SELECT reserved FROM commerce_inventory_balances WHERE variant_id=$1',[f.v.id])).rows[0]).toEqual({reserved:0});
+    await privileged("UPDATE commerce_orders SET reservation_expires_at=now()-interval '1 minute' WHERE id=$1",[o.id]);
+    await privileged('SELECT commerce_expire_store_orders($1)',[store]);
+    expect((await pg.query("SELECT status FROM commerce_orders WHERE id=$1",[o.id])).rows[0]).toEqual({status:'CANCELLED'});
   }));
   it('paid-first: the customer cancels an unpaid order once; nobody else can',()=>context('manager',async()=>{
     const f=await approvalFixture();const o=await f.submit();

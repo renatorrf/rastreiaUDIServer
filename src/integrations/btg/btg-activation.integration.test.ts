@@ -45,6 +45,9 @@ describe('BTG activation: isolated PostgreSQL migration, HTTP and RLS',()=>{
    GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA rastreia TO rastreia_runtime;`);
   for(const name of ['0049_company_service_settings.sql','0065_btg_authorization.sql','0066_btg_company_settings.sql','0071_btg_platform_activation.sql','0078_btg_application_edit.sql'])
    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/'+name,import.meta.url),'utf8')+'COMMIT;');
+  // 0081 adds the card-product columns; the commerce tables themselves are out of this suite's scope.
+  await pg.exec('ALTER TABLE btg_platform_applications ADD COLUMN payment_link_enabled boolean NOT NULL DEFAULT false, ADD COLUMN payment_link_webhook_id uuid');
+  await pg.exec('GRANT UPDATE(payment_link_enabled,payment_link_webhook_id) ON btg_platform_applications TO rastreia_runtime');
   const hashed=await argon2.hash(password);
   await query('INSERT INTO platform_admins(id,password_hash) VALUES($1,$2)',[admin,hashed]);
   await query('INSERT INTO tenants(id) VALUES($1)',[tenant]);await query('INSERT INTO users(id,password_hash) VALUES($1,$2)',[user,hashed]);
@@ -80,8 +83,8 @@ describe('BTG activation: isolated PostgreSQL migration, HTTP and RLS',()=>{
   await expect(store.configuration(manager,otherCompany)).rejects.toMatchObject({code:'BTG_AUTHORIZATION_INVALID'});
  });
  it('blocks stale edits and changes while payments await reconciliation',async()=>{
-  const edit=(extra:Record<string,unknown>)=>app.inject({method:'PATCH',url:'/platform/btg/applications/'+applicationId,headers,payload:{...input,clientSecret:'',webhookId:null,linkedCount:1,expectedVersion:1,...extra}});
-  expect((await edit({name:'Novo nome'})).statusCode).toBe(200);
+  const edit=(extra:Record<string,unknown>)=>app.inject({method:'PATCH',url:'/platform/btg/applications/'+applicationId,headers,payload:{...input,clientSecret:'',webhookId:null,paymentLinkEnabled:false,paymentLinkWebhookId:null,linkedCount:1,expectedVersion:1,...extra}});
+  const first=await edit({name:'Novo nome'});expect(first.statusCode,first.body).toBe(200);
   expect((await edit({})).statusCode).toBe(409);
   expect((await edit({expectedVersion:2,clientId:'changed'})).statusCode).toBe(409);
   expect((await bind(1)).statusCode).toBe(409);

@@ -41,8 +41,8 @@ export async function resolveCompanyService(client:Pick<PoolClient,'query'>,env:
     `SELECT enabled,public_config,secret_config_encrypted,version FROM rastreia.company_service_settings WHERE company_id=$1 AND provider=$2`,[companyId,provider])).rows[0];
   if(!row)return environmentValues(env,provider);
   if(provider==='BTG' && row.public_config['platformApplicationId']){
-    const application=(await client.query<{mode:string;client_id:string;secrets_encrypted:string;webhook_id:string|null}>(
-      'SELECT mode,client_id,secrets_encrypted,webhook_id FROM rastreia.btg_platform_applications WHERE id=$1',
+    const application=(await client.query<{mode:string;client_id:string;secrets_encrypted:string;webhook_id:string|null;payment_link_enabled:boolean;payment_link_webhook_id:string|null}>(
+      'SELECT mode,client_id,secrets_encrypted,webhook_id,payment_link_enabled,payment_link_webhook_id FROM rastreia.btg_platform_applications WHERE id=$1',
       [row.public_config['platformApplicationId']])).rows[0];
     // An explicit platform binding must never silently fall back to legacy credentials.
     if(!application)return {provider,enabled:false,source:'company',version:row.version,values:{managedByActivation:true}};
@@ -51,6 +51,10 @@ export async function resolveCompanyService(client:Pick<PoolClient,'query'>,env:
       mode:application.mode,clientId:application.client_id,...secrets,webhookId:application.webhook_id??'',
       pixKey:String(row.public_config['activationPixKey']??''),managedByActivation:true,
       platformApplicationId:String(row.public_config['platformApplicationId']),
+      paymentLinkEnabled:application.payment_link_enabled,
+      paymentLinkWebhookId:application.payment_link_webhook_id??'',
+      activationAccountNumber:String(row.public_config['activationAccountNumber']??''),
+      activationAccountBranch:String(row.public_config['activationAccountBranch']??''),
     }};
   }
   let secrets:Record<string,string>={};

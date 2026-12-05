@@ -8,8 +8,14 @@ import { rejectionDiagnostic, type BtgRejectionDiagnostic } from './btg.diagnost
 
 export const BTG_CALLBACK = '/integrations/btg/callback';
 export const BTG_SCOPE = 'openid empresas.btgpactual.com/pix-cash-in';
+export const BTG_PAYMENT_LINK_SCOPE_DEFAULT = 'brn:btg:empresas:banking:payment-link';
+export function btgPaymentLinkScope(env: AppEnv) { return env.BTG_PAYMENT_LINK_SCOPE || BTG_PAYMENT_LINK_SCOPE_DEFAULT; }
+/** The authorization request carries exactly the products enabled for the application. */
+export function btgRequestedScopes(env: AppEnv, credentials: Pick<BtgCredentials, 'paymentLink'>) {
+  return credentials.paymentLink ? [...BTG_SCOPE.split(' '), btgPaymentLinkScope(env)] : [...BTG_SCOPE.split(' ')];
+}
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-export interface BtgCredentials { mode:'sandbox'|'production';clientId:string;clientSecret:string;version:number; }
+export interface BtgCredentials { mode:'sandbox'|'production';clientId:string;clientSecret:string;version:number;paymentLink?:boolean; }
 const stateSchema = z.object({ purpose: z.literal('btg-authorization'), companyId: z.uuid(),
   tenantId: z.uuid(), userId: z.uuid(), storeIds: z.array(z.uuid()), sessionId: z.string(),
   mode: z.enum(['sandbox', 'production']), clientId: z.string(), redirectUri: z.string(), settingsVersion:z.number().int().positive(),
@@ -52,7 +58,7 @@ export function readState(env: AppEnv, ticket: string): BtgState {
 export function authorizationUrl(env: AppEnv, ticket: string,credentials:BtgCredentials) {
   const url = new URL('/oauth2/authorize', btgConfig(env,credentials).issuer);
   url.search = new URLSearchParams({ client_id: credentials.clientId, response_type: 'code',
-    redirect_uri: env.BTG_REDIRECT_URI, scope: BTG_SCOPE, prompt: 'login', state: ticket }).toString();
+    redirect_uri: env.BTG_REDIRECT_URI, scope: btgRequestedScopes(env,credentials).join(' '), prompt: 'login', state: ticket }).toString();
   return url.href;
 }
 export const tokenSchema = z.object({ access_token: z.string().min(1).max(32768),
@@ -65,7 +71,7 @@ export interface BtgExchangeDiagnostic extends Partial<BtgRejectionDiagnostic> {
   category:'HTTP_REJECTED'|'TIMEOUT'|'NETWORK_ERROR'|'INVALID_JSON'|'INVALID_TOKEN_RESPONSE'|'MISSING_SCOPES';
   httpStatus?:number;
   invalidFields?:TokenField[];
-  missingScopes?:Array<'openid'|'pix_cash_in'>;
+  missingScopes?:Array<'openid'|'pix_cash_in'|'payment_link'>;
 }
 /** Contains only locally defined codes/field names. Never retain provider bodies or error causes. */
 export class BtgTokenExchangeError extends AppError {
@@ -101,9 +107,10 @@ export async function exchangeCode(env: AppEnv, code: string, credentials:BtgCre
   }
   const tokens=parsed.data;
   const granted=tokens.scope.split(' ');
-  const missingScopes:Array<'openid'|'pix_cash_in'>=[];
+  const missingScopes:Array<'openid'|'pix_cash_in'|'payment_link'>=[];
   if(!granted.includes('openid'))missingScopes.push('openid');
   if(!granted.includes('empresas.btgpactual.com/pix-cash-in'))missingScopes.push('pix_cash_in');
+  if(credentials.paymentLink&&!granted.includes(btgPaymentLinkScope(env)))missingScopes.push('payment_link');
   if(missingScopes.length)throw new BtgTokenExchangeError({category:'MISSING_SCOPES',httpStatus:response.status,missingScopes});
   return tokens;
 }

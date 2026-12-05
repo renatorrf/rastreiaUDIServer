@@ -32,7 +32,9 @@ export async function fulfillCommerceOrder(client:PoolClient,id:string,create=cr
   if(!a||!Number.isFinite(Number(a.latitude))||!Number.isFinite(Number(a.longitude))||!a.addressLine||!a.city||!a.state)throw new Error('Commerce delivery address incomplete');
   const items=(await client.query<{quantity:number;product_name:string;variant_name:string;attributes:{size?:string;color?:string};preparation_notes:string}>(
    'SELECT quantity,product_name,variant_name,attributes,preparation_notes FROM commerce_order_items WHERE order_id=$1 ORDER BY product_name,variant_id',[id])).rows;
-  const payment=order.payment_method==='PIX'?'PIX PAGO — não cobrar novamente.':`COBRAR NA MAQUININHA: R$ ${(Number(order.total_cents)/100).toFixed(2).replace('.',',')}. Levar maquininha.`;
+  const payment=order.payment_method==='CARD_PRESENT'
+  ?`COBRAR NA MAQUININHA: R$ ${(Number(order.total_cents)/100).toFixed(2).replace('.',',')}. Levar maquininha.`
+  :'PAGO — não cobrar novamente.';
   const summary=items.map(i=>`${i.quantity}x ${i.product_name} (${[i.variant_name,i.attributes.size,i.attributes.color].filter(Boolean).join(' · ')})${i.preparation_notes?' — '+i.preparation_notes:''}`).join('\n');
   const instructions=`Pedido catálogo #${order.number}\n${payment}\n${summary}`;
   const input:CreateDeliveryInput={storeId:order.store_id,externalReference:`CAT-${order.number}`,recipientName:order.customer_name.slice(0,160),
