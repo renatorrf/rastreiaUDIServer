@@ -35,6 +35,7 @@ export const billingProfileSchema=z.object({
   dueDay:z.number().int().min(1).max(31),startsOn:z.iso.date(),periodicity:z.literal('MONTHLY').default('MONTHLY'),
   preferredPaymentMethod:z.string().trim().min(2).max(50).default('MANUAL'),graceDays:z.number().int().min(0).max(365).default(0),
   timezone:timezoneSchema.default('America/Sao_Paulo'),internalNotes:z.string().max(2000).default(''),enabled:z.boolean().default(false),
+  autoIssue:z.boolean().default(true),
 });
 export const invoiceSchema=z.object({storeId:z.string().uuid(),period:z.iso.date().refine(value=>value.endsWith('-01'),'Competência deve iniciar no dia 01.'),
   chargeType:z.string().trim().min(2).max(50).default('SUBSCRIPTION'),description:z.string().trim().min(2).max(240),

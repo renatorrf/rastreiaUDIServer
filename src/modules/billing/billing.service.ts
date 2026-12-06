@@ -20,18 +20,18 @@ export async function saveBillingProfile(client:PoolClient,env:AppEnv,auth:Platf
   if(before && expectedVersion!==before.version) throw conflict('Dados alterados em outra sessão; recarregue antes de salvar.');
   const result=await client.query(`INSERT INTO billing_profiles(tenant_id,store_id,legal_name,trade_name,tax_id_encrypted,state_registration,
     municipal_registration,financial_email,financial_phone,financial_contact,billing_address,plan_code,recurring_amount,additional_amount,
-    due_day,starts_on,preferred_payment_method,grace_days,timezone,internal_notes,enabled)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+    due_day,starts_on,preferred_payment_method,grace_days,timezone,internal_notes,enabled,auto_issue)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
     ON CONFLICT(store_id) DO UPDATE SET legal_name=EXCLUDED.legal_name,trade_name=EXCLUDED.trade_name,tax_id_encrypted=EXCLUDED.tax_id_encrypted,
       state_registration=EXCLUDED.state_registration,municipal_registration=EXCLUDED.municipal_registration,financial_email=EXCLUDED.financial_email,
       financial_phone=EXCLUDED.financial_phone,financial_contact=EXCLUDED.financial_contact,billing_address=EXCLUDED.billing_address,
       plan_code=EXCLUDED.plan_code,recurring_amount=EXCLUDED.recurring_amount,additional_amount=EXCLUDED.additional_amount,due_day=EXCLUDED.due_day,
       starts_on=EXCLUDED.starts_on,preferred_payment_method=EXCLUDED.preferred_payment_method,grace_days=EXCLUDED.grace_days,
-      timezone=EXCLUDED.timezone,internal_notes=EXCLUDED.internal_notes,enabled=EXCLUDED.enabled,version=billing_profiles.version+1,updated_at=now()
+      timezone=EXCLUDED.timezone,internal_notes=EXCLUDED.internal_notes,enabled=EXCLUDED.enabled,auto_issue=EXCLUDED.auto_issue,version=billing_profiles.version+1,updated_at=now()
     RETURNING id,version`,[store.tenant_id,storeId,input.legalName,input.tradeName,
       encryptPayload({taxId:input.taxId},env.MESSAGE_PAYLOAD_SECRET||env.TRACKING_TOKEN_PEPPER),input.stateRegistration,input.municipalRegistration,
       input.financialEmail,input.financialPhone,input.financialContact,JSON.stringify(input.billingAddress),input.planCode,input.recurringAmount,
-      input.additionalAmount,input.dueDay,input.startsOn,input.preferredPaymentMethod,input.graceDays,input.timezone,input.internalNotes,input.enabled]);
+      input.additionalAmount,input.dueDay,input.startsOn,input.preferredPaymentMethod,input.graceDays,input.timezone,input.internalNotes,input.enabled,input.autoIssue]);
   const sanitize=(value:Record<string,unknown>|undefined)=>{if(!value)return null;
     return Object.fromEntries(Object.entries(value).filter(([key])=>!['taxId','tax_id_encrypted'].includes(key)));};
   await masterAudit(client,auth,{action:'billing.profile_updated',entityType:'billing_profile',entityId:result.rows[0].id,
@@ -39,6 +39,10 @@ export async function saveBillingProfile(client:PoolClient,env:AppEnv,auth:Platf
   return result.rows[0];
 }
 export const invoiceSelect=`SELECT invoice.*,store.name AS store_name,tenant.name AS tenant_name,
+  (SELECT json_build_object('id',charge.id,'status',charge.status,'amountCents',charge.amount_cents,'expiresAt',charge.expires_at,'paidAt',charge.paid_at,
+    'failureReason',charge.failure_reason,'reviewReason',charge.review_reason,'providerId',charge.provider_id)
+   FROM invoice_pix_charges charge WHERE charge.invoice_id=invoice.id
+   ORDER BY (charge.status IN ('CREATED','REQUESTED','PENDING')) DESC,charge.created_at DESC LIMIT 1) AS "pixCharge",
   COALESCE((SELECT sum(amount) FROM invoice_items WHERE invoice_id=invoice.id),0)::text AS total,
   COALESCE((SELECT sum(amount) FROM invoice_payments WHERE invoice_id=invoice.id),0)::text AS paid,
   (COALESCE((SELECT sum(amount) FROM invoice_items WHERE invoice_id=invoice.id),0)-
@@ -99,6 +103,8 @@ export async function registerInvoicePayment(client:PoolClient,auth:PlatformAuth
   if(cents(input.amount)<=0n||cents(input.amount)>cents(detail.balance))throw conflict('O valor deve ser positivo e não pode ultrapassar o saldo.');
   await client.query(`INSERT INTO invoice_payments(tenant_id,invoice_id,amount,paid_at,method,reference,idempotency_key,actor_platform_admin_id,reason)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[invoice.tenant_id,id,input.amount,input.paidAt,input.method,input.reference??null,`${auth.userId}:${key}`,auth.userId,input.reason]);
+  // The balance changed: the open Pix code is retired and a new one is generated for what remains.
+  await client.query('SELECT rastreia.invoice_pix_close($1)',[id]);
   if(cents(input.amount)===cents(detail.balance))await recordInvoiceState(client,invoice,'PAID',input.reason,auth.userId);
   await reconcileFinancialHold(client,invoice.store_id,auth.userId);
   await masterAudit(client,auth,{action:'invoice.payment_registered',entityType:'invoice',entityId:id,tenantId:invoice.tenant_id,

@@ -16,6 +16,7 @@ import { maintainWorkdays } from '../modules/workdays/workday.service.js';
 import { expireCommerceOrders } from '../modules/commerce/order-maintenance.js';
 import { maintainCommercePix } from '../modules/commerce/pix.service.js';
 import { maintainCommerceCard } from '../modules/commerce/card.service.js';
+import { maintainInvoicePix } from '../modules/billing/billing-pix.service.js';
 import { maintainCommerceFulfillment } from '../modules/commerce/order-fulfillment.service.js';
 import { expireCommerceLives } from '../modules/commerce/live-maintenance.js';
 import { maintainLiveVideo } from '../modules/commerce/live-video.service.js';
@@ -61,7 +62,7 @@ async function tick(): Promise<void> {
         workdays = await maintainWorkdays(database, Boolean(env.PUSH_VAPID_SUBJECT && env.PUSH_VAPID_PUBLIC_KEY && env.PUSH_VAPID_PRIVATE_KEY));
         await database.query(`UPDATE rastreia.courier_service_preferences SET availability_status='OFFLINE',latitude=NULL,longitude=NULL,accuracy=NULL,
           location_authorized_at=NULL,location_expires_at=NULL,updated_at=now() WHERE availability_status='AVAILABLE' AND location_expires_at<=now()`);
-        if (env.BILLING_ENABLED) await processBillingBatch(database);
+        if (env.BILLING_ENABLED) await processBillingBatch(database, undefined, env);
         recurring = await materializeActiveShiftTemplates(database);
         confirmations = await createDueShiftConfirmations(database);
         reminders = await sendDueShiftReminders(database);
@@ -114,13 +115,21 @@ function tickFulfillment(){
 }
 const fulfillmentInterval=setInterval(tickFulfillment,5000);
 tickFulfillment();
+let invoicePixWork:Promise<void>|undefined;
+function tickInvoicePix(){
+  if(invoicePixWork)return;
+  invoicePixWork=maintainInvoicePix(database,env).catch(()=>{process.stderr.write('billing worker: Pix reconciliation failed; retry scheduled\n');}).finally(()=>{invoicePixWork=undefined;});
+}
+const invoicePixInterval=setInterval(tickInvoicePix,30000);
+tickInvoicePix();
 
 async function close(): Promise<void> {
   clearInterval(interval);
   clearInterval(pixInterval);
   clearInterval(cardInterval);
   clearInterval(fulfillmentInterval);
-  await Promise.all([pixWork,cardWork,fulfillmentWork]);
+  clearInterval(invoicePixInterval);
+  await Promise.all([pixWork,cardWork,fulfillmentWork,invoicePixWork]);
   await redis.close();
   await database.end();
   process.exit(0);

@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import QRCode from 'qrcode';
 import type { PoolClient } from 'pg';
 import type { AppEnv } from '../../config/env.js';
 import { withPlatformTransaction, withTenantTransaction, type Database } from '../../database/pool.js';
@@ -12,9 +13,20 @@ import { billingProfileSchema, invoiceSchema, moneySchema, cents } from './billi
 import type { BillingProfileRow } from './billing.types.js';
 import { createInvoice, invoiceDetail, invoiceSelect, lockInvoice, masterAudit, reconcileFinancialHold,
   recordInvoiceState, registerInvoicePayment, saveBillingProfile } from './billing.service.js';
+import type { InvoiceDetailRow } from './billing.types.js';
 
 const idOf=(request:FastifyRequest)=>z.object({id:z.string().uuid()}).parse(request.params).id;
 const reasonSchema=z.object({reason:z.string().trim().min(5).max(500)});
+/** Invoice plus the open Pix charge, with the QR code of its copy-paste code. */
+async function pixDetail(client:PoolClient,id:string,manager=false){
+  const invoice=await invoiceDetail(client,id) as unknown as InvoiceDetailRow&{pixCharge:Record<string,unknown>|null};
+  const charge=(await client.query<{status:string;emv:string|null;expires_at:Date|null}>(`SELECT status,emv,expires_at FROM invoice_pix_charges
+    WHERE invoice_id=$1 ORDER BY (status IN ('CREATED','REQUESTED','PENDING')) DESC,created_at DESC LIMIT 1`,[id])).rows[0];
+  const visible=manager?{status:invoice.pixCharge?.status,amountCents:invoice.pixCharge?.amountCents,expiresAt:invoice.pixCharge?.expiresAt,paidAt:invoice.pixCharge?.paidAt}:invoice.pixCharge;
+  return {...invoice,serverTime:new Date().toISOString(),
+    pixCharge:charge&&visible?{...visible,copyPaste:charge.status==='PENDING'?charge.emv:null,
+     qrDataUrl:charge.status==='PENDING'&&charge.emv?await QRCode.toDataURL(charge.emv,{width:320,margin:2,errorCorrectionLevel:'M'}):null}:null};
+}
 export async function billingRoutes(app:FastifyInstance,database:Database,env:AppEnv) {
   const master=authenticatePlatform(env,database);
   const manager=[authenticate(env,database),requireRoles('TENANT_MANAGER')];
@@ -35,7 +47,7 @@ export async function billingRoutes(app:FastifyInstance,database:Database,env:Ap
       reason:z.string().trim().min(5).max(500)}).parse(request.body);
     return mutate(request,reply,'billing.profile',{id,...input},client=>saveBillingProfile(client,env,request.platformAuth,id,input.profile,input.reason,input.version));
   });
-  const list=async(client:PoolClient,query:unknown)=>{
+  const list=async(client:PoolClient,query:unknown,manager=false)=>{
     const filters=z.object({tenantId:z.string().uuid().optional(),companyId:z.string().uuid().optional(),storeId:z.string().uuid().optional(),status:z.enum(['DRAFT','ISSUED','OVERDUE','DELINQUENT','PAID','CANCELLED']).optional(),
       from:z.iso.date().optional(),to:z.iso.date().optional(),limit:z.coerce.number().int().min(1).max(200).default(100),
       offset:z.coerce.number().int().min(0).max(100000).default(0)}).parse(query);
@@ -43,12 +55,27 @@ export async function billingRoutes(app:FastifyInstance,database:Database,env:Ap
       AND ($2::text IS NULL OR invoice.status=$2) AND ($3::date IS NULL OR invoice.due_date>=$3)
       AND ($4::date IS NULL OR invoice.due_date<=$4) AND ($7::uuid IS NULL OR invoice.tenant_id=$7)
       AND ($8::uuid IS NULL OR store.company_id=$8) ORDER BY invoice.due_date DESC,invoice.id LIMIT $5 OFFSET $6`,
-    [filters.storeId??null,filters.status??null,filters.from??null,filters.to??null,filters.limit,filters.offset,filters.tenantId??null,filters.companyId??null]);return {data:result.rows};
+    [filters.storeId??null,filters.status??null,filters.from??null,filters.to??null,filters.limit,filters.offset,filters.tenantId??null,filters.companyId??null]);
+    // The tenant sees what to pay; bank identifiers and internal reasons stay with the Master.
+    return {data:result.rows.map(row=>{const {pixCharge,...invoice}=row as Record<string,unknown>&{pixCharge:Record<string,unknown>|null};
+      return manager?{...invoice,pixCharge:pixCharge?{status:pixCharge.status,amountCents:pixCharge.amountCents,expiresAt:pixCharge.expiresAt,paidAt:pixCharge.paidAt}:null}:row;})};
   };
   app.get('/platform/invoices',{preHandler:master},request=>withPlatformTransaction(database,request.platformAuth,client=>list(client,request.query)));
-  app.get('/me/invoices',{preHandler:manager},request=>withTenantTransaction(database,request.auth,client=>list(client,request.query)));
-  app.get('/platform/invoices/:id',{preHandler:master},request=>withPlatformTransaction(database,request.platformAuth,client=>invoiceDetail(client,idOf(request))));
-  app.get('/me/invoices/:id',{preHandler:manager},request=>withTenantTransaction(database,request.auth,client=>invoiceDetail(client,idOf(request))));
+  app.get('/me/invoices',{preHandler:manager},request=>withTenantTransaction(database,request.auth,client=>list(client,request.query,true)));
+  app.get('/platform/invoices/:id',{preHandler:master},request=>withPlatformTransaction(database,request.platformAuth,client=>pixDetail(client,idOf(request))));
+  app.get('/me/invoices/:id',{preHandler:manager},request=>withTenantTransaction(database,request.auth,client=>pixDetail(client,idOf(request),true)));
+  const retryReason=z.object({reason:z.string().trim().min(5).max(500)});
+  app.post('/platform/invoices/:id/pix-charge/retry',{preHandler:master},async(request,reply)=>{
+    const id=idOf(request);const input=retryReason.parse(request.body);
+    return mutate(request,reply,'invoice.pix_retry',{id,...input},async client=>{
+      const invoice=await lockInvoice(client,id);
+      if(!['ISSUED','OVERDUE','DELINQUENT'].includes(invoice.status))throw conflict('Somente faturas em aberto recebem nova cobrança.');
+      const abandoned=(await client.query<{invoice_pix_retry:number}>('SELECT rastreia.invoice_pix_retry($1)',[id])).rows[0]!.invoice_pix_retry;
+      if(!abandoned)throw conflict('Não há cobrança Pix com falha ou em conferência para esta fatura.');
+      await masterAudit(client,request.platformAuth,{action:'invoice.pix_charge_retried',entityType:'invoice',entityId:id,tenantId:invoice.tenant_id,
+        before:{abandoned},after:{status:'CANCELLED'},reason:input.reason});return {abandoned};
+    });
+  });
   app.post('/platform/invoices',{preHandler:master},async(request,reply)=>{
     const input=invoiceSchema.parse(request.body);return mutate(request,reply,'invoice.create',input,client=>createInvoice(client,request.platformAuth,input));
   });

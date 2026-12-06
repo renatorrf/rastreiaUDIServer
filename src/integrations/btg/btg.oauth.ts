@@ -47,13 +47,30 @@ export function createState(env: AppEnv, auth: AuthContext, companyId: string, c
     nonce: randomBytes(32).toString('base64url'), exp: Date.now() + 10 * 60_000 };
   return { state, ticket: encryptPayload(state, env.BTG_ENCRYPTION_SECRET) };
 }
+/** Authorization of the platform's own receiving account, started by a Master administrator. */
+export const BTG_PLATFORM_PURPOSE='btg-platform-receiver';
+const platformStateSchema = z.object({ purpose: z.literal(BTG_PLATFORM_PURPOSE), adminId:z.uuid(), applicationId:z.uuid(),
+  applicationVersion:z.number().int().positive(),redirectUri:z.string(), nonce:z.string(), exp:z.number() });
+export type BtgPlatformState = z.infer<typeof platformStateSchema>;
+type OpenState={purpose:string;exp:number;redirectUri:string};
+function openState(env:AppEnv,ticket:string):OpenState {
+  if (!ticket || ticket.length > 16_384) throw invalidAuthorization();
+  const state=decryptPayload<OpenState>(ticket, env.BTG_ENCRYPTION_SECRET);
+  if (state.exp <= Date.now() || state.redirectUri !== env.BTG_REDIRECT_URI) throw invalidAuthorization();
+  return state;
+}
 export function readState(env: AppEnv, ticket: string): BtgState {
-  try {
-    if (!ticket || ticket.length > 16_384) throw invalidAuthorization();
-    const state = stateSchema.parse(decryptPayload(ticket, env.BTG_ENCRYPTION_SECRET));
-    if (state.exp <= Date.now() || state.redirectUri !== env.BTG_REDIRECT_URI) throw invalidAuthorization();
-    return state;
-  } catch { throw invalidAuthorization(); }
+  try { return stateSchema.parse(openState(env,ticket)); } catch { throw invalidAuthorization(); }
+}
+export function readPlatformState(env:AppEnv,ticket:string):BtgPlatformState|null {
+  try { const state=openState(env,ticket);return state.purpose===BTG_PLATFORM_PURPOSE?platformStateSchema.parse(state):null; }
+  catch(error) { if(error instanceof AppError)throw error;throw invalidAuthorization(); }
+}
+export function createPlatformState(env:AppEnv,adminId:string,applicationId:string,credentials:BtgCredentials) {
+  btgConfig(env,credentials);
+  const state:BtgPlatformState={purpose:BTG_PLATFORM_PURPOSE,adminId,applicationId,applicationVersion:credentials.version,
+    redirectUri:env.BTG_REDIRECT_URI,nonce:randomBytes(32).toString('base64url'),exp:Date.now()+10*60_000};
+  return {state,ticket:encryptPayload(state,env.BTG_ENCRYPTION_SECRET)};
 }
 export function authorizationUrl(env: AppEnv, ticket: string,credentials:BtgCredentials) {
   const url = new URL('/oauth2/authorize', btgConfig(env,credentials).issuer);
