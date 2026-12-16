@@ -99,13 +99,17 @@ const envSchema = z.object({
   SMS_API_KEY: optionalSecret,
   SMS_API_URL: optionalSecret,
   OBJECT_STORAGE_PATH: z.string().trim().default('.data/objects'),
-  OBJECT_STORAGE_PROVIDER: z.enum(['local', 's3']).default('local'),
+  OBJECT_STORAGE_PROVIDER: z.enum(['local', 's3', 'cloudinary']).default('local'),
   S3_ENDPOINT: optionalSecret,
   S3_REGION: z.string().trim().default('us-east-1'),
   S3_BUCKET: optionalSecret,
   S3_ACCESS_KEY_ID: optionalSecret,
   S3_SECRET_ACCESS_KEY: optionalSecret,
   S3_FORCE_PATH_STYLE: z.string().default('false').transform((value) => value === 'true'),
+  CLOUDINARY_CLOUD_NAME: optionalSecret,
+  CLOUDINARY_API_KEY: optionalSecret,
+  CLOUDINARY_API_SECRET: optionalSecret,
+  CLOUDINARY_FOLDER: z.string().trim().regex(/^[a-zA-Z0-9/_-]{1,80}$/).default('rastreiaUDI'),
   PROOF_MAX_FILE_SIZE_BYTES: z.coerce.number().int().min(1024).max(5_242_880).default(5_242_880),
   PUBLIC_TRACKING_BASE_URL: optionalSecret,
   TRACKING_TOKEN_PEPPER: z.string().min(32),
@@ -180,9 +184,14 @@ const envSchema = z.object({
   if (env.METRICS_BEARER_TOKEN.length < 32) {
     issue('METRICS_BEARER_TOKEN', 'Use uma credencial exclusiva de ao menos 32 caracteres.');
   }
-  if (env.OBJECT_STORAGE_PROVIDER !== 's3' || !env.S3_BUCKET
-      || !env.S3_ACCESS_KEY_ID || !env.S3_SECRET_ACCESS_KEY) {
-    issue('OBJECT_STORAGE_PROVIDER', 'Storage S3 e credenciais são obrigatórios em produção.');
+  if (env.OBJECT_STORAGE_PROVIDER === 's3' && (!env.S3_BUCKET || !env.S3_ACCESS_KEY_ID || !env.S3_SECRET_ACCESS_KEY)) {
+    issue('OBJECT_STORAGE_PROVIDER', 'Storage S3 exige bucket e credenciais em produção.');
+  }
+  if (env.OBJECT_STORAGE_PROVIDER === 'cloudinary' && (!env.CLOUDINARY_CLOUD_NAME || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET)) {
+    issue('OBJECT_STORAGE_PROVIDER', 'Storage Cloudinary exige cloud name, API key e API secret.');
+  }
+  if (env.OBJECT_STORAGE_PROVIDER === 'local') {
+    issue('OBJECT_STORAGE_PROVIDER', 'O disco local é efêmero em produção; use S3 ou Cloudinary.');
   }
   if (env.MESSAGE_PAYLOAD_SECRET.length < 32
       || env.MESSAGE_PAYLOAD_SECRET === env.TRACKING_TOKEN_PEPPER) {

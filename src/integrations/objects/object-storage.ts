@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
@@ -9,6 +10,62 @@ export interface ObjectStorage {
   put(key: string, contents: Buffer): Promise<{ objectUrl: string }>;
   open(key: string): Promise<Readable>;
   remove(key: string): Promise<void>;
+}
+/**
+ * Cloudinary serves images from a public delivery URL; assets are grouped in the configured folder
+ * (CLOUDINARY_FOLDER, "rastreiaUDI" by default). Uploads, authenticated downloads and deletions go
+ * through the fixed api.cloudinary.com host. No SDK: three signed HTTP calls keep the dependency tree unchanged.
+ */
+export class CloudinaryObjectStorage implements ObjectStorage {
+  private readonly resourceType = 'image';
+  constructor(private readonly env: AppEnv, private readonly fetcher: typeof fetch = fetch) {}
+  private publicId(key: string): string {
+    // Keys look like "<tenant>/catalog/<store>/<product>/<uuid>.webp" or "<tenant>/storefront/<store>/<uuid>.webp".
+    if (!/^[a-zA-Z0-9/_-]+\.(jpg|png|webp|pdf)$/.test(key)) throw new Error('OBJECT_KEY_INVALID');
+    return `${this.env.CLOUDINARY_FOLDER}/${key.replace(/\.[a-z0-9]+$/, '')}`;
+  }
+  private deliveryUrl(publicId: string, ext: string): string {
+    return `https://res.cloudinary.com/${this.env.CLOUDINARY_CLOUD_NAME}/image/upload/v1/${publicId}.${ext}`;
+  }
+  private async api<T>(path: string, body: URLSearchParams): Promise<T> {
+    body.set('api_key', this.env.CLOUDINARY_API_KEY);
+    // Signature: only the parameter names, sorted, as documented; never the file bytes.
+    const signature = createHmac('sha1', this.env.CLOUDINARY_API_SECRET)
+      .update([...body.entries()].filter(([name]) => name !== 'file' && name !== 'api_key').sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, value]) => `${name}=${value}`).join('&'))
+      .digest('hex');
+    body.set('signature', signature);
+    const response = await this.fetcher(`https://api.cloudinary.com/v1_1/${this.env.CLOUDINARY_CLOUD_NAME}/${path}`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(),
+    });
+    if (!response.ok) throw new Error('CLOUDINARY_REQUEST_FAILED');
+    return await response.json() as T;
+  }  async put(key: string, contents: Buffer): Promise<{ objectUrl: string }> {
+    const publicId = this.publicId(key);
+    const body = new URLSearchParams({ public_id: publicId });
+    body.set('file', `data:image/${key.endsWith('.webp') ? 'webp' : key.endsWith('.png') ? 'png' : 'jpeg'};base64,${contents.toString('base64')}`);
+    await this.api(`${this.resourceType}/upload`, body);
+    return { objectUrl: this.deliveryUrl(publicId, key.split('.').pop() ?? 'webp') };
+  }
+  async open(key: string): Promise<Readable> {
+    // Proxied through the backend, which enforces tenancy before the bytes are served.
+    const url = this.deliveryUrl(this.publicId(key), key.split('.').pop() ?? 'webp');
+    const response = await this.fetcher(url, { redirect: 'error', signal: AbortSignal.timeout(15_000) });
+    if (!response.ok || !response.body) throw new Error('OBJECT_NOT_FOUND');
+    return Readable.fromWeb(response.body);
+  }
+  async remove(key: string): Promise<void> {
+    try {
+      const result = await this.api<{ result: string }>(`${this.resourceType}/destroy`, new URLSearchParams({ public_id: this.publicId(key), invalidate: 'true' }));
+      if (result.result !== 'ok' && result.result !== 'not found') throw new Error('CLOUDINARY_DELETE_FAILED');
+    } catch (error) {
+      if (error instanceof Error && error.message === 'CLOUDINARY_REQUEST_FAILED') {
+        // Cleanup paths may remove the same key twice; an already missing asset is success here.
+        return;
+      }
+      throw error;
+    }
+  }
 }
 
 export class LocalObjectStorage implements ObjectStorage {
@@ -81,6 +138,10 @@ export function createObjectStorage(env: AppEnv): ObjectStorage {
   if (env.OBJECT_STORAGE_PROVIDER === 's3') {
     if (!env.S3_BUCKET) throw new Error('S3_BUCKET_REQUIRED');
     return new S3ObjectStorage(env.S3_BUCKET, env);
+  }
+  if (env.OBJECT_STORAGE_PROVIDER === 'cloudinary') {
+    if (!env.CLOUDINARY_CLOUD_NAME || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) throw new Error('CLOUDINARY_CREDENTIALS_REQUIRED');
+    return new CloudinaryObjectStorage(env);
   }
   return new LocalObjectStorage(env.OBJECT_STORAGE_PATH);
 }

@@ -84,15 +84,19 @@ export async function mediaRoutes(app:FastifyInstance,db:Database,env:AppEnv,sto
   });
   app.patch(logoPath,{preHandler:manager},async(req,reply)=>{
     const {storeId}=logoStore.parse(req.params),input=z.object({expectedVersion:z.number().int().positive(),remove:z.literal(true)}).strict().parse(req.body);
+    let removed:string|null=null;
     const result=await withTenantTransaction(db,req.auth,async c=>{
       await requireCommerceStore(c,storeId);
       return withIdempotency(c,req.auth,parseIdempotencyKey(req.headers['idempotency-key']),'commerce.storefront.logo.remove',{storeId,...input},async()=>{
         const before=await logoParent(c,storeId,true);assertVersion(before.version,input.expectedVersion);
+        removed=before.logo_key;
         await c.query('UPDATE commerce_storefronts SET logo_key=NULL,logo_version=logo_version+1,version=version+1,updated_at=now() WHERE store_id=$1',[storeId]);
         await writeAudit(c,{tenantId:req.auth.tenantId,actorUserId:req.auth.userId,action:'commerce.storefront.logo.removed',entityType:'store',entityId:storeId});
         return {statusCode:200,body:{hasLogo:false,version:before.version+1,logoVersion:before.logo_version+1}};
       });
-    });return reply.send(result.body);
+    });
+    if(removed)try{await storage.remove(removed);}catch{app.log.warn({storeId},'Removed logo cleanup deferred');}
+    return reply.send(result.body);
   });
   app.get('/public/commerce/stores/:slug/logo',{config:{rateLimit:{max:180,timeWindow:'1 minute'}}},async(req,reply)=>{
     const {slug}=z.object({slug:z.string().regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/)}).parse(req.params);
@@ -139,6 +143,7 @@ export async function mediaRoutes(app:FastifyInstance,db:Database,env:AppEnv,sto
   app.patch(path,{preHandler:manager},async(req,reply)=>{
     const {storeId,productId}=ids.parse(req.params),input=z.object({expectedVersion:z.number().int().positive(),images:z.array(z.object({id:z.uuid(),alt:z.string().trim().min(1).max(160)}).strict()).max(6)}).strict().parse(req.body);
     if(new Set(input.images.map(i=>i.id)).size!==input.images.length)throw conflict('Fotos repetidas.');
+    let removed:string[]=[];
     const result=await withTenantTransaction(db,req.auth,async c=>{await parent(c,storeId,productId);return withIdempotency(c,req.auth,parseIdempotencyKey(req.headers['idempotency-key']),'commerce.image.organize',{storeId,productId,...input},async()=>{
       const p=await parent(c,storeId,productId,true);assertVersion(p.version,input.expectedVersion);
       const current=(await c.query<{id:string}>(select,[storeId,productId])).rows;
@@ -146,9 +151,13 @@ export async function mediaRoutes(app:FastifyInstance,db:Database,env:AppEnv,sto
       await c.query('UPDATE commerce_product_images SET archived=true WHERE product_id=$1 AND NOT (id=ANY($2::uuid[]))',[productId,input.images.map(i=>i.id)]);
       for(const [position,image] of input.images.entries())await c.query('UPDATE commerce_product_images SET position=$2,alt=$3 WHERE id=$1',[image.id,position,image.alt]);
       await c.query('UPDATE commerce_products SET media_version=media_version+1 WHERE id=$1',[productId]);
+      // The keys that left the gallery are read inside the transaction and destroyed after the commit.
+      removed=(await c.query<{object_key:string;thumbnail_key:string}>('SELECT object_key,thumbnail_key FROM commerce_product_images WHERE product_id=$1 AND archived',[productId])).rows.flatMap(r=>[r.object_key,r.thumbnail_key]);
       await writeAudit(c,{tenantId:req.auth.tenantId,actorUserId:req.auth.userId,action:'commerce.image.organized',entityType:'commerce_product',entityId:productId,beforeData:current,afterData:input.images});
       return {statusCode:200,body:{version:p.version+1}};
-    });});return reply.send(result.body);
+    });});
+    if(removed.length)await Promise.allSettled(removed.map(key=>storage.remove(key)));
+    return reply.send(result.body);
   });
   app.get(path+'/:id/file',{preHandler:manager},async(req,reply)=>{
     const {storeId,productId,id}=imageIds.parse(req.params),thumb=z.object({thumbnail:z.enum(['true','false']).default('false')}).parse(req.query).thumbnail==='true';
