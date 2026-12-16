@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AppEnv } from '../../config/env.js';
 import { withPlatformTransaction, type Database } from '../../database/pool.js';
-import { conflict, notFound, unauthorized } from '../../shared/errors.js';
+import { AppError, conflict, notFound, unauthorized } from '../../shared/errors.js';
 import { updateTenantSchema } from '../tenants/tenant.routes.js';
 import { withPlatformIdempotency } from './platform-idempotency.js';
 import { masterAudit } from '../billing/billing.service.js';
@@ -51,6 +51,23 @@ export async function platformRoutes(app: FastifyInstance, database: Database, e
     const input = loginSchema.parse(request.body);
     const result = await platformLogin(database, env, { ...input, ip: request.ip,
       ...(request.headers['user-agent'] ? { userAgent: request.headers['user-agent'] } : {}) });
+    reply.setCookie('rastreia_platform_refresh', result.refreshToken,
+      sessionCookieOptions(env, '/platform/auth', 'strict'));
+    return { accessToken: result.accessToken, expiresIn: result.expiresIn, user: result.user };
+  });
+  // Commercial partners enter the same portal with e-mail and password only: the platform access token
+  // stays exclusive to the Master. This door never opens a Master account.
+  app.post('/platform/auth/partner-login', {
+    config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
+    preHandler: async (_request, reply) => { reply.header('Cache-Control', 'no-store'); },
+  }, async (request, reply) => {
+    const input = loginSchema.parse(request.body);
+    const result = await platformLogin(database, env, { ...input, ip: request.ip,
+      ...(request.headers['user-agent'] ? { userAgent: request.headers['user-agent'] } : {}) });
+    if (result.user.role !== 'PARTNER') {
+      await platformLogout(database, env, result.refreshToken);
+      throw new AppError(403, 'PARTNER_LOGIN_REQUIRED', 'Esta entrada é exclusiva para parceiros comerciais.');
+    }
     reply.setCookie('rastreia_platform_refresh', result.refreshToken,
       sessionCookieOptions(env, '/platform/auth', 'strict'));
     return { accessToken: result.accessToken, expiresIn: result.expiresIn, user: result.user };

@@ -9,9 +9,11 @@ export interface AuthContext {
   sessionId: string;
 }
 
+export type PlatformRole = 'PLATFORM_ADMIN' | 'PARTNER';
+
 export interface PlatformAuthContext {
   userId: string;
-  role: 'PLATFORM_ADMIN';
+  role: PlatformRole;
   sessionId: string;
 }
 

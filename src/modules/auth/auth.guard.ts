@@ -71,12 +71,19 @@ export function authenticatePlatform(env: AppEnv, database: Database) {
       throw forbidden('Seu perfil autenticado não possui acesso Master.');
     }
     try {
+      // Partner tokens open only their own routes; everything else under the platform keeps requiring the Master.
+      if (request.platformAuth.role === 'PARTNER' && !/^\/platform\/partner(\/|$)/.test((request.url ?? '').split('?')[0] ?? '')) {
+        throw new Error('partner_route_forbidden');
+      }
       const active = await withPlatformTransaction(database, request.platformAuth, async (client) => {
-        const result = await client.query<{ active: boolean }>("SELECT status = 'ACTIVE' AS active FROM platform_admins WHERE id = $1", [request.platformAuth.userId]);
+        const result = request.platformAuth.role === 'PARTNER'
+          ? await client.query<{ active: boolean }>("SELECT status = 'ACTIVE' AS active FROM partners WHERE id = $1", [request.platformAuth.userId])
+          : await client.query<{ active: boolean }>("SELECT status = 'ACTIVE' AS active FROM platform_admins WHERE id = $1", [request.platformAuth.userId]);
         return result.rows[0]?.active === true;
       });
       if (!active) throw new Error('inactive');
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.message === 'partner_route_forbidden') throw forbidden('Seu perfil de parceiro não possui acesso a esta área.');
       logAuthFailure(request, env, 'platform_session_inactive', { user_id: request.platformAuth.userId });
       throw unauthorized('Sessão administrativa inválida ou expirada.');
     }

@@ -76,6 +76,8 @@ describe('Platform billing: automatic issue and Pix charges in the receiver acco
   await pg.exec(`CREATE FUNCTION is_master() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT EXISTS(SELECT 1 FROM platform_admins WHERE id=nullif(current_setting('app.platform_admin_id',true),'')::uuid AND status='ACTIVE')$$`);
   for(const name of ['0024_platform_idempotency.sql','0031_unit_billing.sql','0049_company_service_settings.sql','0065_btg_authorization.sql','0066_btg_company_settings.sql','0071_btg_platform_activation.sql','0078_btg_application_edit.sql','0082_platform_billing_receiver.sql','0083_invoice_pix_charges.sql'])
    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/'+name,import.meta.url),'utf8')+'COMMIT;').catch(error=>{throw new Error(name+': '+(error as Error).message);});
+  // Partner commissions (0084) have their own suite; here the hook reached on manual payment is a no-op.
+  await pg.exec(`CREATE FUNCTION rastreia.partner_commission_apply(p_invoice uuid) RETURNS void LANGUAGE sql AS $$SELECT 1$$`);
   const hashed=await argon2.hash(password);
   await query("INSERT INTO platform_admins(id,name,email,password_hash) VALUES($1,'Master teste','master@example.test',$2)",[admin,hashed]);
   await query('INSERT INTO tenants(id) VALUES($1),($2)',[tenant,otherTenant]);await query('INSERT INTO users(id,password_hash) VALUES($1,$2),($3,$2)',[user,hashed,outsider.userId]);
@@ -86,8 +88,9 @@ describe('Platform billing: automatic issue and Pix charges in the receiver acco
   await query("INSERT INTO user_store_access(tenant_user_id,user_id,store_id) SELECT id,$2::uuid,$3::uuid FROM tenant_users WHERE tenant_id=$1::uuid AND user_id=$2::uuid AND role='TENANT_MANAGER' LIMIT 1",[tenant,user,unit]);
   await query("INSERT INTO btg_platform_applications(name,mode,client_id,secrets_encrypted,created_by) VALUES('Plataforma','production','platform-client',$1,$2),('Sandbox','sandbox','sandbox-client',$1,$2)",
    [encryptPayload({clientSecret:'platform-secret'},env.BTG_ENCRYPTION_SECRET),admin]);
+  // Due on the 28th: the invoice must still be "issued", not overdue, whenever in the month this suite runs.
   await query(`INSERT INTO billing_profiles(tenant_id,store_id,legal_name,trade_name,tax_id_encrypted,financial_email,financial_contact,billing_address,plan_code,recurring_amount,due_day,starts_on,enabled)
-   VALUES($1,$2,'Loja teste ME','Loja teste','enc','fin@example.test','Financeiro','{}','BASICO',150.00,10,date_trunc('month',now())::date,true)`,[tenant,unit]);
+   VALUES($1,$2,'Loja teste ME','Loja teste','enc','fin@example.test','Financeiro','{}','BASICO',150.00,28,date_trunc('month',now())::date,true)`,[tenant,unit]);
   app=Fastify();app.decorateRequest('auth');app.decorateRequest('platformAuth');
   app.setErrorHandler((err,_req,res)=>{const e=err as Error&{statusCode?:number};res.code(err instanceof ZodError?422:e.statusCode??500).send({message:e.message,code:(err as {code?:string}).code});});
   await app.register(cookie);await btgActivationRoutes(app,db,env);await btgReceiverRoutes(app,db,env);await btgRoutes(app,db,env,{fetcher});await billingRoutes(app,db,env);
@@ -195,7 +198,7 @@ describe('Platform billing: automatic issue and Pix charges in the receiver acco
  });
  it('keeps the draft when the unit has automatic emission off, even with the receiver ready',async()=>{
   await query(`INSERT INTO billing_profiles(tenant_id,store_id,legal_name,trade_name,tax_id_encrypted,financial_email,financial_contact,billing_address,plan_code,recurring_amount,due_day,starts_on,enabled,auto_issue)
-   VALUES($1,$2,'Outra ME','Outra','enc','fin@example.test','Financeiro','{}','BASICO',90.00,10,date_trunc('month',now())::date,true,false)`,[otherTenant,otherUnit]);
+   VALUES($1,$2,'Outra ME','Outra','enc','fin@example.test','Financeiro','{}','BASICO',90.00,28,date_trunc('month',now())::date,true,false)`,[otherTenant,otherUnit]);
   expect(await processBillingBatch(db,otherUnit,env)).toMatchObject({drafts:1,issued:0,charges:0});
   expect((await query('SELECT status FROM invoices WHERE store_id=$1',[otherUnit])).rows).toEqual([{status:'DRAFT'}]);
   expect((await query('SELECT count(*)::int AS n FROM invoice_pix_charges c JOIN invoices i ON i.id=c.invoice_id WHERE i.store_id=$1',[otherUnit])).rows[0]).toEqual({n:0});

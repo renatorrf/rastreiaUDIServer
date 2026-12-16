@@ -69,7 +69,12 @@ export async function setTenantContext(client: PoolClient, context: TenantContex
 }
 
 export async function setPlatformContext(client: PoolClient, context: PlatformAuthContext): Promise<void> {
-  await client.query("SELECT set_config('app.platform_admin_id', $1, true)", [context.userId]);
+  // A partner never carries the master setting: database functions tell them apart by app.partner_id.
+  if (context.role === 'PARTNER') {
+    await client.query("SELECT set_config('app.platform_admin_id', '', true), set_config('app.partner_id', $1, true)", [context.userId]);
+    return;
+  }
+  await client.query("SELECT set_config('app.platform_admin_id', $1, true), set_config('app.partner_id', '', true)", [context.userId]);
 }
 
 export async function withPlatformTransaction<T>(

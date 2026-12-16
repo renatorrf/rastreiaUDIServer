@@ -20,7 +20,7 @@ const claimsSchema = z.object({
 
 const platformClaimsSchema = z.object({
   sub: z.string().uuid(),
-  role: z.literal('PLATFORM_ADMIN'),
+  role: z.enum(['PLATFORM_ADMIN', 'PARTNER']),
   sessionId: z.string().uuid(),
   tokenType: z.enum(['access', 'refresh']),
 });
@@ -80,11 +80,12 @@ export async function createTokenPair(env: AppEnv, subject: TokenSubject): Promi
 
 export async function createPlatformTokenPair(
   env: AppEnv,
-  subject: { userId: string; sessionId?: string },
+  subject: { userId: string; sessionId?: string; role?: 'PLATFORM_ADMIN' | 'PARTNER' },
 ): Promise<TokenPair> {
   const sessionId = subject.sessionId ?? randomUUID();
+  const role = subject.role ?? 'PLATFORM_ADMIN';
   const signPlatform = (tokenType: 'access' | 'refresh', secret: string, ttlSeconds: number) => new SignJWT({
-    role: 'PLATFORM_ADMIN', sessionId, tokenType,
+    role, sessionId, tokenType,
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuer(issuer)

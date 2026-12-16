@@ -6,10 +6,15 @@ import { encryptPayload } from '../../shared/encrypted-payload.js';
 import { cents, type BillingProfileInput, type InvoiceInput } from './billing.schemas.js';
 import type { InvoiceRow, InvoiceDetailRow, BillingProfileRow } from './billing.types.js';
 
+/** Audit of a platform request: the Master or, for partner requests, the partner itself. */
+function auditActor(auth:PlatformAuthContext) {
+  return auth.role==='PARTNER'?{column:'actor_partner_id',id:auth.userId}:{column:'actor_platform_admin_id',id:auth.userId};
+}
 export async function masterAudit(client:PoolClient,auth:PlatformAuthContext,input:{action:string;entityType:string;entityId:string;
   tenantId?:string;before?:unknown;after?:unknown;reason:string}) {
-  await client.query(`INSERT INTO platform_audit_logs(actor_platform_admin_id,action,entity_type,entity_id,target_tenant_id,before_data,after_data,reason)
-    VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8)`,[auth.userId,input.action,input.entityType,input.entityId,input.tenantId??null,
+  const actor=auditActor(auth);
+  await client.query(`INSERT INTO platform_audit_logs(${actor.column},action,entity_type,entity_id,target_tenant_id,before_data,after_data,reason)
+    VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8)`,[actor.id,input.action,input.entityType,input.entityId,input.tenantId??null,
       JSON.stringify(input.before??null),JSON.stringify(input.after??null),input.reason]);
 }
 export async function saveBillingProfile(client:PoolClient,env:AppEnv,auth:PlatformAuthContext,storeId:string,
@@ -92,6 +97,7 @@ export async function reconcileFinancialHold(client:PoolClient,storeId:string,ac
   if(pending)return;
   const released=await client.query(`UPDATE unit_financial_holds SET released_at=now(),scheduled_at=NULL,updated_at=now()
     WHERE store_id=$1 AND released_at IS NULL RETURNING id,tenant_id`,[storeId]);
+  // Runs from the worker without any actor; only the Master is ever recorded here.
   if(released.rowCount)await client.query(`INSERT INTO platform_audit_logs(actor_platform_admin_id,action,entity_type,entity_id,target_tenant_id,reason)
     VALUES($1,'billing.hold_released','store',$2,$3,'Não há fatura inadimplente em aberto.')`,[actor??null,storeId,released.rows[0].tenant_id]);
 }
@@ -105,6 +111,8 @@ export async function registerInvoicePayment(client:PoolClient,auth:PlatformAuth
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[invoice.tenant_id,id,input.amount,input.paidAt,input.method,input.reference??null,`${auth.userId}:${key}`,auth.userId,input.reason]);
   // The balance changed: the open Pix code is retired and a new one is generated for what remains.
   await client.query('SELECT rastreia.invoice_pix_close($1)',[id]);
+  // Paid by hand: the partner earns on this invoice exactly as on a Pix paid one.
+  await client.query('SELECT rastreia.partner_commission_apply($1::uuid)',[id]);
   if(cents(input.amount)===cents(detail.balance))await recordInvoiceState(client,invoice,'PAID',input.reason,auth.userId);
   await reconcileFinancialHold(client,invoice.store_id,auth.userId);
   await masterAudit(client,auth,{action:'invoice.payment_registered',entityType:'invoice',entityId:id,tenantId:invoice.tenant_id,

@@ -18,6 +18,8 @@ export const accessScopeSchema=z.object({level:z.enum(['TENANT','COMPANY','STORE
 export const provisionOrganizationSchema=z.object({group:groupSchema,manager:managerSchema,
   scope:z.object({level:z.enum(['TENANT','COMPANY','STORE']),targetKeys:z.array(z.string().min(1).max(60)).max(100).default([])}),
   companies:z.array(z.object({key:z.string().min(1).max(60),company:companySchema,
+    // Only the Master attributes a sale to a partner; a partner's own requests are bound to itself by the server.
+    partnerId:z.string().uuid().optional(),setupAmountCents:z.number().int().min(0).max(100000000).optional(),
     units:z.array(z.object({key:z.string().min(1).max(60),store:storeSchema,billing:billingProfileSchema})).min(1).max(20)})).min(1).max(20),
 }).superRefine((input,ctx)=>{
   const keys=input.companies.flatMap(company=>[company.key,...company.units.map(unit=>unit.key)]);

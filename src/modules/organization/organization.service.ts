@@ -8,12 +8,18 @@ import { masterAudit, saveBillingProfile } from '../billing/billing.service.js';
 import { inviteManager } from '../platform/platform-units.routes.js';
 import { accessScopeSchema, companySchema, provisionOrganizationSchema } from './organization.schemas.js';
 
-export async function createCompany(client:PoolClient,env:AppEnv,auth:PlatformAuthContext,tenantId:string,input:z.infer<typeof companySchema>) {
+/** `partnerId` is resolved by the caller: itself for a partner, the chosen one for the Master, none otherwise. */
+export async function createCompany(client:PoolClient,env:AppEnv,auth:PlatformAuthContext,tenantId:string,input:z.infer<typeof companySchema>,partnerId?:string) {
   if(!(await client.query("SELECT id FROM tenants WHERE id=$1 AND status='ACTIVE' FOR SHARE",[tenantId])).rowCount)throw conflict('Grupo inativo ou inexistente.');
-  const row=(await client.query<{id:string}>(`INSERT INTO companies(tenant_id,name,legal_name,tax_id_encrypted,business_activity) VALUES($1,$2,$3,$4,$5) RETURNING id`,
-    [tenantId,input.name,input.legalName,encryptPayload({taxId:input.taxId},env.MESSAGE_PAYLOAD_SECRET||env.TRACKING_TOKEN_PEPPER),input.businessActivity??'GENERAL'])).rows[0]!;
+  if(partnerId&&!(await client.query("SELECT 1 FROM partners WHERE id=$1 AND status='ACTIVE'",[partnerId])).rowCount)
+    throw conflict('O parceiro comercial informado não existe ou está bloqueado.');
+  // The owner goes in the INSERT: the partner row policy only accepts a company created as its own from the start.
+  const row=(await client.query<{id:string}>(`INSERT INTO companies(tenant_id,name,legal_name,tax_id_encrypted,business_activity,partner_id)
+    VALUES($1,$2,$3,$4,$5,$6::uuid) RETURNING id`,
+    [tenantId,input.name,input.legalName,encryptPayload({taxId:input.taxId},env.MESSAGE_PAYLOAD_SECRET||env.TRACKING_TOKEN_PEPPER),input.businessActivity??'GENERAL',partnerId??null])).rows[0]!;
   await masterAudit(client,auth,{action:'company.created',entityType:'company',entityId:row.id,tenantId,
-    after:{name:input.name,legalName:input.legalName,businessActivity:input.businessActivity??'GENERAL',taxIdMasked:`***${input.taxId.slice(-4)}`},reason:'Empresa jurídica cadastrada pelo Master.'});
+    after:{name:input.name,legalName:input.legalName,businessActivity:input.businessActivity??'GENERAL',taxIdMasked:`***${input.taxId.slice(-4)}`,partnerId:partnerId??null},
+    reason:auth.role==='PARTNER'?'Empresa cadastrada pelo parceiro comercial.':'Empresa jurídica cadastrada pelo Master.'});
   return row;
 }
 
@@ -28,7 +34,9 @@ export async function grantScope(client:PoolClient,auth:PlatformAuthContext,user
     AND company_id IS NOT DISTINCT FROM $4::uuid AND store_id IS NOT DISTINCT FROM $5::uuid AND status='ACTIVE' FOR UPDATE`,
     [userId,input.tenantId,input.level,input.companyId??null,input.storeId??null])).rows[0];
   const scope=existing??(await client.query<{id:string}>(`INSERT INTO user_access_scopes(tenant_id,user_id,scope_level,company_id,store_id,valid_until,created_by)
-    VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[input.tenantId,userId,input.level,input.companyId??null,input.storeId??null,input.validUntil??null,auth.userId])).rows[0]!;
+    VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[input.tenantId,userId,input.level,input.companyId??null,input.storeId??null,input.validUntil??null,
+    // The column records which Master granted it; a partner's grant is traced by its audit rows instead.
+    auth.role==='PARTNER'?null:auth.userId])).rows[0]!;
   if(existing)await client.query('UPDATE user_access_scopes SET valid_from=now(),valid_until=$2 WHERE id=$1',[scope.id,input.validUntil??null]);
   await masterAudit(client,auth,{action:'scope.granted',entityType:'access_scope',entityId:scope.id,tenantId:input.tenantId,after:{userId,...input},reason});
   return scope;
@@ -39,8 +47,11 @@ export async function provisionOrganization(client:PoolClient,env:AppEnv,auth:Pl
     [input.group.name,input.group.slug,input.group.timezone])).rows[0]!;
   const targets=new Map<string,{companyId:string;storeId?:string}>();
   for(const draft of input.companies) {
-    const company=await createCompany(client,env,auth,tenant.id,draft.company);
+    // A partner may only attribute the sale to itself; the Master chooses the partner, if any.
+    const partnerId=auth.role==='PARTNER'?auth.userId:draft.partnerId;
+    const company=await createCompany(client,env,auth,tenant.id,draft.company,partnerId);
     targets.set(draft.key,{companyId:company.id});
+    if(partnerId)await client.query('SELECT rastreia.partner_setup_commission($1,$2,$3::bigint)',[partnerId,company.id,draft.setupAmountCents??0]);
     for(const unit of draft.units) {
       const s=unit.store;
       const store=(await client.query<{id:string}>(`INSERT INTO stores(tenant_id,company_id,name,address_line,address_number,complement,neighborhood,
