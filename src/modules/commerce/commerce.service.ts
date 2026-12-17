@@ -62,7 +62,6 @@ export async function saveProduct(client: PoolClient, auth: AuthContext, storeId
     throw conflict('Selecione uma categoria desta unidade.');
   const company=(await client.query<{activity:string}>('SELECT c.business_activity AS activity FROM companies c JOIN stores s ON s.company_id=c.id AND s.tenant_id=c.tenant_id WHERE s.id=$1',[storeId])).rows[0];
   const food=company?.activity==='FOOD';
-  if(input.acceptsNotes && !food && !before?.accepts_notes)throw conflict('Observações de preparo são habilitadas para empresas de alimentação.');
   const groupId=input.addonCategoryId===undefined?before?.addon_category_id??null:input.addonCategoryId;
   const category=groupId?(await client.query('SELECT addons FROM commerce_categories WHERE id=$1 AND store_id=$2 AND is_addon AND active FOR SHARE',[groupId,storeId])).rows[0]:null;
   if(groupId&&!category)throw conflict('Selecione uma categoria de adicionais ativa desta unidade.');
@@ -73,7 +72,8 @@ export async function saveProduct(client: PoolClient, auth: AuthContext, storeId
     if(id && (await client.query('SELECT 1 FROM commerce_variants WHERE product_id=$1 AND active AND NOT is_default AND addon_keys IS NULL',[id])).rowCount)throw conflict('Arquive as variantes personalizadas antes de ativar adicionais.');
     if(id && !(await client.query("SELECT 1 FROM commerce_variants WHERE product_id=$1 AND is_default AND active AND coalesce(attributes->>'size','')='' AND coalesce(attributes->>'color','')=''",[id])).rowCount)throw conflict('Ative a opção padrão sem tamanho ou cor para configurar adicionais.');
   }
-  const values=[id ?? auth.tenantId,storeId,input.name,input.sku,input.description,input.categoryId,input.priceCents,input.costCents,input.active,input.barcode===undefined?(before?.barcode??null):input.barcode,input.stockMode??before?.stock_mode??(food?'MADE_TO_ORDER':'STOCKED'),input.acceptsNotes??before?.accepts_notes??food,JSON.stringify(addons),groupId];
+  // Observações por item valem para qualquer tipo de loja; produto novo aceita, salvo se a loja disser o contrário.
+  const values=[id ?? auth.tenantId,storeId,input.name,input.sku,input.description,input.categoryId,input.priceCents,input.costCents,input.active,input.barcode===undefined?(before?.barcode??null):input.barcode,input.stockMode??before?.stock_mode??(food?'MADE_TO_ORDER':'STOCKED'),input.acceptsNotes??before?.accepts_notes??true,JSON.stringify(addons),groupId];
   const row=(await client.query(id ? `UPDATE commerce_products SET name=$3,sku=$4,description=$5,category_id=$6,
     price_cents=$7,cost_cents=$8,active=$9,barcode=$10,stock_mode=$11,accepts_notes=$12,addons=$13,addon_category_id=$14,version=version+1,updated_at=now() WHERE id=$1 AND store_id=$2 RETURNING id`
     : `INSERT INTO commerce_products(tenant_id,store_id,name,sku,description,category_id,price_cents,cost_cents,active,barcode,stock_mode,accepts_notes,addons,addon_category_id)

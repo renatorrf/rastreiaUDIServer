@@ -18,6 +18,8 @@ import {whatsappRecipient} from '../communications/tracking-whatsapp.service.js'
 
 export const checkoutSchema=z.object({expectedVersion:z.number().int().positive(),paymentVersion:z.number().int().nonnegative(),paymentMethod:z.enum(['PIX','CARD_PRESENT']),fulfillment:z.enum(['DELIVERY','PICKUP']),
   profileId:z.uuid(),profileVersion:z.string().min(10).max(80).refine(value=>!Number.isNaN(Date.parse(value)), 'Confira a versão do cadastro.'),consent:z.literal(true),
+  // Uma observação para o pedido inteiro: o cliente escreve no fechamento, e a loja e o entregador leem.
+  customerNotes:z.string().trim().max(500).optional(),
   offer:z.object({id:z.uuid(),discount:z.number().int().positive()}).strict().optional()}).strict();
 export const orderTransitionSchema=z.object({expectedVersion:z.number().int().positive(),status:z.enum(['CONFIRMED','CANCELLED','READY_PICKUP','COMPLETED']),reason:z.string().trim().max(500).default('')}).strict()
   .refine(v=>v.status!=='CANCELLED'||v.reason.length>=5,{message:'Informe o motivo do cancelamento.',path:['reason']});
@@ -80,8 +82,8 @@ export async function orderRoutes(app:FastifyInstance,db:Database,env:AppEnv){
     const {id}=z.object({id:z.uuid()}).parse(req.params),input=checkoutSchema.parse(req.body);
     parseIdempotencyKey(req.headers['idempotency-key']);const owner=cartTokenHash(req.headers['x-commerce-cart-token']);
     reply.header('Cache-Control','no-store');
-    try{return await identity(req,async c=>{const order=(await c.query('SELECT commerce_checkout_for_approval($1,$2,$3,$4,$5,$6,$7,$8,$9) AS data',
-      [id,owner,input.expectedVersion,requestHash(input),input.fulfillment,input.profileId,input.profileVersion,input.paymentVersion,input.paymentMethod])).rows[0]!.data;
+    try{return await identity(req,async c=>{const order=(await c.query('SELECT commerce_checkout_for_approval($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS data',
+      [id,owner,input.expectedVersion,requestHash(input),input.fulfillment,input.profileId,input.profileVersion,input.paymentVersion,input.paymentMethod,input.customerNotes??null])).rows[0]!.data;
       return input.offer?(await c.query('SELECT retention_apply($1,$2,$3) AS data',[input.offer.id,order.id,input.offer.discount])).rows[0]!.data:order;
     });}catch(e){return orderError(e);}
   });

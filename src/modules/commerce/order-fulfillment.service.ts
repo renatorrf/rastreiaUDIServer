@@ -6,7 +6,7 @@ import { createDeliveryInTransaction,type CreateDeliveryInput } from '../deliver
 interface FulfillmentOrder {
  id:string;tenant_id:string;store_id:string;approved_by:string;number:string;customer_name:string;whatsapp:string;
  address: {addressLine:string;addressNumber:string;complement?:string;neighborhood?:string;city:string;state:string;postalCode?:string;latitude:number;longitude:number};
- payment_method:string;total_cents:string;delivery_id:string|null;
+ payment_method:string;total_cents:string;delivery_id:string|null;customer_notes:string;
 }
 
 /** Trusted worker only. Store + order locks serialize retries with approval/cancellation.
@@ -36,7 +36,9 @@ export async function fulfillCommerceOrder(client:PoolClient,id:string,create=cr
   ?`COBRAR NA MAQUININHA: R$ ${(Number(order.total_cents)/100).toFixed(2).replace('.',',')}. Levar maquininha.`
   :'PAGO — não cobrar novamente.';
   const summary=items.map(i=>`${i.quantity}x ${i.product_name} (${[i.variant_name,i.attributes.size,i.attributes.color].filter(Boolean).join(' · ')})${i.preparation_notes?' — '+i.preparation_notes:''}`).join('\n');
-  const instructions=`Pedido catálogo #${order.number}\n${payment}\n${summary}`;
+  // A observação do cliente para o pedido inteiro vem antes dos itens, para um pedido longo nunca cortá-la.
+  const note=order.customer_notes.trim();
+  const instructions=`Pedido catálogo #${order.number}\n${payment}${note?`\nObservação do cliente: ${note}`:''}\n${summary}`;
   const input:CreateDeliveryInput={storeId:order.store_id,externalReference:`CAT-${order.number}`,recipientName:order.customer_name.slice(0,160),
    recipientPhone:order.whatsapp,recipientWhatsapp:order.whatsapp,addressLine:a.addressLine,addressNumber:a.addressNumber,complement:a.complement,
    neighborhood:a.neighborhood,city:a.city,state:a.state,postalCode:a.postalCode,latitude:Number(a.latitude),longitude:Number(a.longitude),

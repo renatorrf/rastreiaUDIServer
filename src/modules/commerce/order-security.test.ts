@@ -29,6 +29,14 @@ describe('checkout HTTP boundary',()=>{
     const response=await app.inject(request());expect(response.statusCode).toBe(200);expect(response.headers['cache-control']).toBe('no-store');
     const call=query.mock.calls.find(([sql])=>String(sql).includes('commerce_checkout'))!;expect(call[1][1]).toHaveLength(64);expect(call[1][4]).toBe('DELIVERY');expect(call[1][5]).toBe(payload.profileId);expect(JSON.stringify(query.mock.calls)).not.toContain(headers['x-commerce-cart-token']);
   });
+  it('carries the customer note to the checkout, trimmed, and refuses one above 500 characters',async()=>{
+    expect((await app.inject({...request(),payload:{...payload,customerNotes:'  Deixar na portaria  '}})).statusCode).toBe(200);
+    const call=query.mock.calls.find(([sql])=>String(sql).includes('commerce_checkout'))!;
+    expect(call[1]).toHaveLength(10);expect(call[1][9]).toBe('Deixar na portaria');
+    expect((await app.inject({...request(),payload:{...payload,customerNotes:'a'.repeat(501)}})).statusCode).toBe(422);
+    // Sem observação no pedido, nenhuma é inventada: o banco guarda uma vazia.
+    await app.inject(request());expect(query.mock.calls.filter(([sql])=>String(sql).includes('commerce_checkout')).at(-1)![1][9]).toBeNull();
+  });
   it('maps stock and stale profile failures to actionable conflict responses',async()=>{
     for(const [code,expected] of [['40001','ORDER_REVIEW_REQUIRED'],['23514','CART_INSUFFICIENT_STOCK']]){
       query.mockImplementation(async(sql:string)=>{if(sql.includes('commerce_checkout'))throw Object.assign(new Error('internal SQL details'),{code});return {rows:[{must_change_password:false}]};});

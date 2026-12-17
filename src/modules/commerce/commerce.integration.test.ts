@@ -90,6 +90,8 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0077_retention_phone_contacts.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0080_commerce_paid_first.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0081_commerce_card_online.sql',import.meta.url),'utf8')+'COMMIT');
+    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0086_commerce_order_notes.sql',import.meta.url),'utf8')+'COMMIT');
+    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0087_checkout_legacy_signature.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.query('INSERT INTO platform_admins VALUES($1)',[masterId]);
     await pg.query('INSERT INTO tenants(id) VALUES($1),($2)',[tenant,otherTenant]);
     const company=randomUUID();await pg.query('INSERT INTO companies(id,tenant_id) VALUES($1,$2)',[company,tenant]);
@@ -516,8 +518,8 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
   async function approvalFixture(method='PIX',mode='DELIVERY',enabled=true){
     const f=await checkoutFixture();await pg.query("UPDATE customer_profiles SET state='MG' WHERE id=$1",[f.profile]);
     await pg.query('INSERT INTO commerce_payment_settings(store_id,tenant_id,enabled,delivery_fee_cents,card_online_enabled) VALUES($1,$2,$3,750,$4)',[store,tenant,enabled,method==='CARD_ONLINE']);
-    const submit=async()=> (await pg.query<{data:TestOrder&{deliveryId:string|null;paymentMethod:string;flowVersion:number;approvalKind:'STORE'|'AUTOMATIC';canCancel:boolean;totalCents:number;payment:{status:string}|null}}>(
-      'SELECT commerce_checkout_for_approval($1,$2,2,$3,$4,$5,$6,1,$7) AS data',[f.id,ownerHash,requestHash({approval:f.id,method}),mode,f.profile,f.profileVersion,method])).rows[0]!.data;
+    const submit=async(note:string|null=null)=> (await pg.query<{data:TestOrder&{customerNotes:string;deliveryId:string|null;paymentMethod:string;flowVersion:number;approvalKind:'STORE'|'AUTOMATIC';canCancel:boolean;totalCents:number;payment:{status:string}|null}}>(
+      'SELECT commerce_checkout_for_approval($1,$2,2,$3,$4,$5,$6,1,$7,$8) AS data',[f.id,ownerHash,requestHash({approval:f.id,method,note}),mode,f.profile,f.profileVersion,method,note])).rows[0]!.data;
     return {...f,submit};
   }
   async function bridge(id:string){
@@ -826,10 +828,38 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
     expect(food).toMatchObject({stockMode:'MADE_TO_ORDER',acceptsNotes:true});
     const beverage=await saveProduct(client,auth,store,{...product,sku:'BEBIDA',stockMode:'STOCKED',acceptsNotes:false});
     expect(beverage).toMatchObject({stockMode:'STOCKED',acceptsNotes:false});
-    expect(await saveProduct(client,auth,store,product,existing!.id as string,1)).toMatchObject({stockMode:'STOCKED',acceptsNotes:false});
+    // Uma edição que não fala de observações mantém o que o produto já tinha.
+    expect(await saveProduct(client,auth,store,product,existing!.id as string,1)).toMatchObject({stockMode:'STOCKED',acceptsNotes:true});
   }));
-  it('does not enable preparation fields for a non-food business',()=>context('manager',async()=>{
-    await expect(saveProduct(client,auth,store,{...product,acceptsNotes:true})).rejects.toMatchObject({statusCode:409});
+  it('lets any business accept item observations, and turn them off per product',()=>context('manager',async()=>{
+    const accepts=await saveProduct(client,auth,store,{...product,acceptsNotes:true});
+    expect(accepts).toMatchObject({acceptsNotes:true});
+    const declined=await saveProduct(client,auth,store,{...product,acceptsNotes:false},accepts!.id as string,1);
+    expect(declined).toMatchObject({acceptsNotes:false});
+    expect(await saveProduct(client,auth,store,product,accepts!.id as string,declined!.version as number)).toMatchObject({acceptsNotes:false});
+    expect(await saveProduct(client,auth,store,{...product,sku:'SEM-NOTA'})).toMatchObject({acceptsNotes:true});
+  }));
+  it('stores the note for the whole order, returns it to the customer and refuses a too long one',()=>context('manager',async()=>{
+    const f=await approvalFixture();const first=await f.submit('  Deixar na portaria  ');
+    expect(first.customerNotes).toBe('Deixar na portaria');
+    // A observação faz parte do pedido repetido: a mesma requisição devolve o pedido como foi criado.
+    expect((await f.submit('  Deixar na portaria  ')).id).toBe(first.id);
+    // Repetir o mesmo carrinho com outra observação é recusado, como qualquer repetição divergente.
+    await expect(f.submit('Outra observação')).rejects.toMatchObject({code:'23505'});
+  }));
+  it('refuses a note for the whole order above 500 characters',()=>context('manager',async()=>{
+    const f=await approvalFixture();
+    await expect(f.submit('a'.repeat(501))).rejects.toMatchObject({code:'22023'});
+  }));
+  it('keeps the order note empty when the customer sends none',()=>context('manager',async()=>{
+    expect((await (await approvalFixture()).submit()).customerNotes).toBe('');
+  }));
+  it('keeps the nine argument checkout of the API published before the note working',()=>context('manager',async()=>{
+    // Mesma chamada da API publicada antes da 0086: cria o pedido, sem observação.
+    const f=await approvalFixture();
+    const legacy=await pg.query<{data:TestOrder&{customerNotes:string}}>(
+      'SELECT commerce_checkout_for_approval($1,$2,2,$3,$4,$5,$6,1,$7) AS data',[f.id,ownerHash,requestHash({approval:f.id,method:'PIX',note:null}),'DELIVERY',f.profile,f.profileVersion,'PIX']);
+    expect(legacy.rows[0]!.data).toMatchObject({status:'WAITING_PAYMENT',customerNotes:''});
   }));
   it('persists preparation notes with cart ownership, optimistic locking and idempotent retries',()=>context('manager',async()=>{
     await pg.query("UPDATE companies SET business_activity='FOOD'");
@@ -850,6 +880,8 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
   for(const kind of ['owner','disabled','length','version'] as const)it(`rejects invalid preparation notes: ${kind}`,()=>context('manager',async()=>{
     if(kind!=='disabled')await pg.query("UPDATE companies SET business_activity='FOOD'");
     const {id,v}=await cartFixture();
+    // Todo produto aceita observações agora; a loja desliga para este.
+    if(kind==='disabled')await pg.query('UPDATE commerce_products SET accepts_notes=false WHERE id=$1',[v.productId]);
     await expect(pg.query('SELECT commerce_cart_change_with_notes($1,$2,$3,1,$4,$5,$6,false,$7)',
       [id,kind==='owner'?otherHash:ownerHash,v.id,kind==='version'?99:1,randomUUID(),requestHash({kind}),kind==='length'?'a'.repeat(501):'Sem alface']))
       .rejects.toMatchObject({code:kind==='owner'?'P0002':kind==='version'?'40001':'22023'});
