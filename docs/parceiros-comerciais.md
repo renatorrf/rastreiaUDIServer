@@ -71,5 +71,10 @@ O provisionamento feito pelo Master (`/platform/organizations/provision`) aceita
 
 ## Pendências de operação
 
-- A migration `0084` precisa ser aplicada no banco antes de publicar a API.
-- Depende também das migrations `0082` e `0083` (cobrança Pix da plataforma).
+- Antes de publicar a API, aplicar no banco de destino as migrations `0082` a `0085` (cobrança Pix da plataforma, parceiros e a correção abaixo).
+
+## Correção de 17/12/2026 (migration `0085`)
+
+A política de `stores` criada na `0084` lia `companies`, e a política `companies_scoped_read` (0033) lê `stores`. As duas se chamavam de volta e o PostgreSQL 9.6 recusava **toda leitura de empresas**, inclusive a do Master (`infinite recursion detected in policy`). A `0085` troca a consulta da política por uma função `SECURITY DEFINER` (`rastreia.partner_company`).
+
+Lição: o banco de teste (PGlite) não tinha a política real de 0033. Ao criar política em tabela que já tem políticas, cubra a leitura como Master no teste de integração — `partners.integration.test.ts` agora reproduz a política de 0033.

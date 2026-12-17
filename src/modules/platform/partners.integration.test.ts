@@ -66,13 +66,15 @@ GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA rastreia TO rastreia_runtime;
     .catch(error=>{throw new Error(name+': '+(error as Error).message);});
   // Defined by 0030 with more context than this suite needs; every later migration depends on it.
   await pg.exec(`CREATE FUNCTION is_master() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT EXISTS(SELECT 1 FROM platform_admins WHERE id=nullif(current_setting('app.platform_admin_id',true),'')::uuid AND status='ACTIVE')$$`);
-  for(const name of ['0024_platform_idempotency.sql','0031_unit_billing.sql','0083_invoice_pix_charges.sql','0084_partner_program.sql'])
+  for(const name of ['0024_platform_idempotency.sql','0031_unit_billing.sql','0083_invoice_pix_charges.sql','0084_partner_program.sql','0085_partner_stores_policy.sql'])
    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/'+name,import.meta.url),'utf8')+'COMMIT;')
     .catch(error=>{throw new Error(name+': '+(error as Error).message);});
   // Policies of 0030/0033 that the loaded migrations expect to find (the real ones DROP older policies).
   await pg.exec(`
    ALTER TABLE companies ENABLE ROW LEVEL SECURITY;ALTER TABLE companies FORCE ROW LEVEL SECURITY;
    CREATE POLICY companies_master ON companies USING(is_master()) WITH CHECK(is_master());
+   -- The real scoped read (0033) reaches stores: kept here because a stores policy that looks back at companies loops with it.
+   CREATE POLICY companies_scoped_read ON companies FOR SELECT USING(EXISTS(SELECT 1 FROM stores WHERE company_id=companies.id));
    ALTER TABLE users ENABLE ROW LEVEL SECURITY;ALTER TABLE users FORCE ROW LEVEL SECURITY;
    CREATE POLICY users_master_insert ON users FOR INSERT WITH CHECK(is_master());
    ALTER TABLE tenant_users ENABLE ROW LEVEL SECURITY;ALTER TABLE tenant_users FORCE ROW LEVEL SECURITY;
@@ -83,7 +85,7 @@ GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA rastreia TO rastreia_runtime;
    CREATE POLICY email_jobs_insert ON email_jobs FOR INSERT WITH CHECK(is_master() OR current_user_id() IS NOT NULL);
    ALTER TABLE user_access_scopes ENABLE ROW LEVEL SECURITY;ALTER TABLE user_access_scopes FORCE ROW LEVEL SECURITY;
    CREATE POLICY scopes_master ON user_access_scopes USING(is_master()) WITH CHECK(is_master());
-   GRANT SELECT,INSERT,UPDATE ON companies,users,tenant_users,identity_actions,email_jobs,user_access_scopes TO rastreia_runtime;`);
+   GRANT SELECT,INSERT,UPDATE ON companies,stores,users,tenant_users,identity_actions,email_jobs,user_access_scopes TO rastreia_runtime;`);
   const hashed=await argon2.hash(password);
   await query("INSERT INTO platform_admins(id,name,email,password_hash) VALUES($1,'Master teste','master@example.test',$2)",[admin,hashed]);
   await query(`INSERT INTO tenants(id,name,slug) VALUES($1,'Grupo teste','grupo-teste')`,[tenant]);
