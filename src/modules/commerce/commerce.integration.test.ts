@@ -92,6 +92,7 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0081_commerce_card_online.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0086_commerce_order_notes.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0087_checkout_legacy_signature.sql',import.meta.url),'utf8')+'COMMIT');
+    await pg.exec('BEGIN;'+await readFile(new URL('../../../migrations/0088_product_addon_groups.sql',import.meta.url),'utf8')+'COMMIT');
     await pg.query('INSERT INTO platform_admins VALUES($1)',[masterId]);
     await pg.query('INSERT INTO tenants(id) VALUES($1),($2)',[tenant,otherTenant]);
     const company=randomUUID();await pg.query('INSERT INTO companies(id,tenant_id) VALUES($1,$2)',[company,tenant]);
@@ -806,6 +807,56 @@ describe('commerce catalog and live contracts with PGlite PostgreSQL RLS',()=>{
     await saveCategory(client,auth,store,{...group,addons:[{name:'Bacon',priceCents:400}]},category.id,1);
     expect((await pg.query('SELECT v.price_cents FROM commerce_variants v JOIN commerce_products p ON p.id=v.product_id WHERE p.addon_category_id=$1 AND v.active AND v.addon_keys IS NOT NULL',[category.id])).rows).toEqual([{price_cents:2900},{price_cents:2900}]);
     await expect(saveCategory(client,auth,store,{...group,active:false},category.id,2)).rejects.toMatchObject({statusCode:409});
+  }));
+  it('builds one variant per combination across linked addon categories and shows them grouped',()=>context('manager',async()=>{
+    await cartFixture(); // publica a vitrine 'loja-carrinho' usada na leitura pública abaixo
+    const flavors:{id:string}=await saveCategory(client,auth,store,{name:'Sabores',active:true,isAddon:true,addons:[{name:'Laranja',priceCents:0},{name:'Limão',priceCents:100}]});
+    const sizes:{id:string}=await saveCategory(client,auth,store,{name:'Tamanhos',active:true,isAddon:true,addons:[{name:'300ml',priceCents:0},{name:'500ml',priceCents:200}]});
+    const created=await saveProduct(client,auth,store,{...product,name:'Suco',sku:'SUCO',stockMode:'STOCKED',addonCategoryIds:[flavors.id,sizes.id]});
+    await privileged('UPDATE commerce_products SET published=true WHERE id=$1',[created!.id]);
+    expect(created).toMatchObject({addonCategoryIds:[flavors.id,sizes.id],addons:[{name:'Laranja',priceCents:0},{name:'Limão',priceCents:100},{name:'300ml',priceCents:0},{name:'500ml',priceCents:200}]});
+    const combos=(await pg.query<{name:string;addon_keys:string[];price_cents:number}>('SELECT name,addon_keys,price_cents FROM commerce_variants WHERE product_id=$1 AND active AND addon_keys IS NOT NULL ORDER BY name',[created!.id as string])).rows;
+    expect(combos).toEqual([
+      {name:'Laranja + 300ml',addon_keys:['Laranja','300ml'],price_cents:2500},
+      {name:'Laranja + 500ml',addon_keys:['Laranja','500ml'],price_cents:2700},
+      {name:'Limão + 300ml',addon_keys:['Limão','300ml'],price_cents:2600},
+      {name:'Limão + 500ml',addon_keys:['Limão','500ml'],price_cents:2800},
+    ]);
+    const listing=(await pg.query<{data:{data:Array<{name:string;addons:unknown;addonGroups:Array<{categoryId:string;categoryName:string;options:unknown}>;variants:Array<{addonKeys:string[]|null}>}>}}>("SELECT commerce_public_products('loja-carrinho','',null,10,0) AS data")).rows[0]!.data.data.find(item=>item.name==='Suco')!;
+    expect(listing.addonGroups).toEqual([
+      {categoryId:flavors.id,categoryName:'Sabores',options:[{name:'Laranja',priceCents:0},{name:'Limão',priceCents:100}]},
+      {categoryId:sizes.id,categoryName:'Tamanhos',options:[{name:'300ml',priceCents:0},{name:'500ml',priceCents:200}]},
+    ]);
+    expect(listing.addons).toEqual([{name:'Laranja',priceCents:0},{name:'Limão',priceCents:100},{name:'300ml',priceCents:0},{name:'500ml',priceCents:200}]);
+    expect(listing.variants.filter(v=>v.addonKeys).length).toBe(4);
+    // Editar as opções de uma categoria regenera as combinações de todos os vinculados.
+    await saveCategory(client,auth,store,{name:'Sabores',active:true,isAddon:true,addons:[{name:'Laranja',priceCents:50},{name:'Limão',priceCents:100}]},flavors.id,1);
+    const updated=(await pg.query<{name:string;price_cents:number}>('SELECT name,price_cents FROM commerce_variants WHERE product_id=$1 AND active AND \'Laranja\'=ANY(addon_keys) ORDER BY name',[created!.id as string])).rows;
+    expect(updated).toEqual([{name:'Laranja + 300ml',price_cents:2550},{name:'Laranja + 500ml',price_cents:2750}]);
+    expect(productSchema.safeParse({...product,addonCategoryIds:[randomUUID(),randomUUID(),randomUUID(),randomUUID()]}).success).toBe(false);
+  }));
+  it('refuses broken addon group links and regenerates nothing for an inactive category',()=>context('manager',async()=>{
+    const flavors:{id:string}=await saveCategory(client,auth,store,{name:'Sabores',active:true,isAddon:true,addons:[{name:'Laranja',priceCents:0}]});
+    const sizes:{id:string}=await saveCategory(client,auth,store,{name:'Tamanhos',active:true,isAddon:true,addons:[{name:'300ml',priceCents:0}]});
+    const repeated:{id:string}=await saveCategory(client,auth,store,{name:'Extras',active:true,isAddon:true,addons:[{name:'Laranja',priceCents:0}]});
+    const created=await saveProduct(client,auth,store,{...product,stockMode:'MADE_TO_ORDER',addonCategoryIds:[flavors.id,sizes.id]});
+    const edit=(addonCategoryIds:string[])=>saveProduct(client,auth,store,{...product,stockMode:'MADE_TO_ORDER',addonCategoryIds},created!.id as string,created!.version as number);
+    await expect(edit([flavors.id,flavors.id])).rejects.toMatchObject({statusCode:409});
+    await expect(edit([flavors.id,sizes.id,flavors.id,randomUUID()])).rejects.toMatchObject({statusCode:409});
+    await expect(edit([flavors.id,repeated.id])).rejects.toMatchObject({statusCode:409});
+    // Vínculo para categoria de outra loja não existe na consulta desta unidade.
+    await privileged("INSERT INTO commerce_categories(id,tenant_id,store_id,name,active,is_addon,addons) VALUES($1,$2,$3,'Alheia',true,true,$4::jsonb)",[randomUUID(),otherTenant,otherStore,'[{"name":"Outra","priceCents":0}]']);
+    const foreign:string=(await privileged("SELECT id FROM commerce_categories WHERE store_id=$1",[otherStore])).rows[0]!.id;
+    await expect(edit([foreign])).rejects.toMatchObject({statusCode:409});
+    // Categoria vinculada desativada: o produto fica sem combinações e não pode ser arquivada.
+    await privileged('UPDATE commerce_categories SET active=false WHERE id=$1',[sizes.id]);
+    expect((await pg.query<{n:number}>('SELECT count(*)::int AS n FROM commerce_variants WHERE product_id=$1 AND active AND addon_keys IS NOT NULL',[created!.id as string])).rows[0]!.n).toBe(0);
+    await expect(saveCategory(client,auth,store,{name:'Tamanhos',active:false,isAddon:true,addons:[{name:'300ml',priceCents:0}]},sizes.id,1)).rejects.toMatchObject({statusCode:409});
+  }));
+  it('keeps inline extras on stocked items after the made to order restriction',()=>context('manager',async()=>{
+    const stocked=await saveProduct(client,auth,store,{...product,stockMode:'STOCKED',addons:[{name:'Canela',priceCents:150}]});
+    const combos=(await pg.query<{name:string;price_cents:number}>('SELECT name,price_cents FROM commerce_variants WHERE product_id=$1 AND active AND addon_keys IS NOT NULL ORDER BY name',[stocked!.id as string])).rows;
+    expect(combos).toEqual([{name:'Com Canela',price_cents:2650}]);
   }));
   it('prices free and paid extras together and carries the selected preparation into checkout',()=>context('manager',async()=>{
     const {id,v,checkout}=await checkoutFixture(true);

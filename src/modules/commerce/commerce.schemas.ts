@@ -16,6 +16,7 @@ export const productSchema = z.object({
   priceCents: cents, costCents: cents, active: z.boolean(),
   stockMode: z.enum(['STOCKED', 'MADE_TO_ORDER']).optional(),
   addons:addonList,addonCategoryId:z.uuid().nullable().optional(),
+  addonCategoryIds:z.array(z.string().uuid()).max(3).refine(v=>new Set(v).size===v.length,'Não repita a mesma categoria de adicionais.').nullable().optional(),
   acceptsNotes: z.boolean().optional(),
 }).strict();
 export const planSchema = z.object({
